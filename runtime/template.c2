@@ -1,0 +1,18 @@
+// {{name}}.c2
+// A new game in C², made from runtime/template.c2 by the content browser's [ + ] (games/). setup() builds the world
+// (its data written as Lua data: rp_spawn) and names its systems (rp_system): <name>_run runs once a tick for each
+// live node that has its components, <name>_tick once a tick, <name>_on_key on keys. Edit it while it runs: it
+// reloads on save. ({{name}} in the template becomes the game's name.)
+#import "replay"
+
+void setup(rp_world *w) {
+    // something to look at: a box that spins, and a title
+    rp_spawn(w, "/objects/box", "{ transform = { x = 0, y = 0 }, spin = 1, color = { 120, 200, 255 },"
+                                "  rect = { w = 60, h = 60, fill = true } }");
+    rp_spawn(w, "/objects/title", "{ transform = { x = -60, y = -120 }, color = { 230, 230, 240 }, text = '{{name}}' }");
+    rp_system(w, "spin", "transform spin");
+}
+
+void spin_run(rp_world *w, rp_node *n, double dt) {
+    rp_set_num(n, "transform.r", rp_num(n, "transform.r") + rp_num(n, "spin") * dt);
+}

@@ -1,0 +1,1147 @@
+// runtime/libm.c2: C²'s own math functions, the same bits on every machine and OS (c2 -det, or
+// C2_set_deterministic, includes it in every program, .c files too; or #include "runtime/libm.c2" yourself).
+// Plain C.  Each is __libm_sin..., and, with -det, sin... too, [[weak]]: define your own `double sin(double x)`
+// and it replaces this one (in a .c2 file, sin.weak(x) is this one).  [[math(precise)]] on a function makes
+// its sin calls __libm_sin's, with or without -det.
+//
+// Only + - * / and sqrt, each rounded once (c2 never fuses a multiply and an add), so every machine computes
+// the same.  Errors measured against 60-digit references (tests/libm/check.py), in ulps:
+//   exp exp2 expm1 log log2 log10 log1p sinh cosh tanh atanh       0.51
+//   pow 0.67 (0.5 for |y log x| < 50)   sin cos tan 0.69 (any argument: Payne-Hanek for the big ones)
+//   atan asin acos 0.66   atan2 0.81   asinh acosh 0.53   cbrt 0.66   hypot 0.5   erf erfc 0.77
+//   tgamma 0.63 (x > 0), 1.8 (x < 0)   lgamma 0.64 (x > 0); near its zeros for x < 0, right only absolutely
+// The float functions (sinf...) round the double result.  Not here, being exact anyway (the C library's):
+// sqrt, fabs, floor, ceil, round, trunc, fmod, remainder, fmin, fmax, fma, ldexp, frexp, modf, copysign.
+// The tables and polynomials come from tests/libm/ (gen.py, fit.py).
+#ifndef __C2_LIBM                                       /* (once: c2 -det includes it too) */
+#define __C2_LIBM
+#include <stdint.h>
+#include <math.h>
+
+const double __libm_exp_tab[256] = {
+    0x1.0000000000000p+0, 0x0.0p+0,
+    0x1.0163da9fb3335p+0, 0x1.b61299ab8cdb7p-54,
+    0x1.02c9a3e778061p+0, -0x1.19083535b085dp-56,
+    0x1.04315e86e7f85p+0, -0x1.0a31c1977c96ep-54,
+    0x1.059b0d3158574p+0, 0x1.d73e2a475b465p-55,
+    0x1.0706b29ddf6dep+0, -0x1.c91dfe2b13c27p-55,
+    0x1.0874518759bc8p+0, 0x1.186be4bb284ffp-57,
+    0x1.09e3ecac6f383p+0, 0x1.1487818316136p-54,
+    0x1.0b5586cf9890fp+0, 0x1.8a62e4adc610bp-54,
+    0x1.0cc922b7247f7p+0, 0x1.01edc16e24f71p-54,
+    0x1.0e3ec32d3d1a2p+0, 0x1.03a1727c57b53p-59,
+    0x1.0fb66affed31bp+0, -0x1.b9bedc44ebd7bp-57,
+    0x1.11301d0125b51p+0, -0x1.6c51039449b3ap-54,
+    0x1.12abdc06c31ccp+0, -0x1.1b514b36ca5c7p-58,
+    0x1.1429aaea92de0p+0, -0x1.32fbf9af1369ep-54,
+    0x1.15a98c8a58e51p+0, 0x1.2406ab9eeab0ap-55,
+    0x1.172b83c7d517bp+0, -0x1.19041b9d78a76p-55,
+    0x1.18af9388c8deap+0, -0x1.11023d1970f6cp-54,
+    0x1.1a35beb6fcb75p+0, 0x1.e5b4c7b4968e4p-55,
+    0x1.1bbe084045cd4p+0, -0x1.95386352ef607p-54,
+    0x1.1d4873168b9aap+0, 0x1.e016e00a2643cp-54,
+    0x1.1ed5022fcd91dp+0, -0x1.1df98027bb78cp-54,
+    0x1.2063b88628cd6p+0, 0x1.dc775814a8495p-55,
+    0x1.21f49917ddc96p+0, 0x1.2a97e9494a5eep-55,
+    0x1.2387a6e756238p+0, 0x1.9b07eb6c70573p-54,
+    0x1.251ce4fb2a63fp+0, 0x1.ac155bef4f4a4p-55,
+    0x1.26b4565e27cddp+0, 0x1.2bd339940e9d9p-55,
+    0x1.284dfe1f56381p+0, -0x1.a4c3a8c3f0d7ep-54,
+    0x1.29e9df51fdee1p+0, 0x1.612e8afad1255p-55,
+    0x1.2b87fd0dad990p+0, -0x1.10adcd6381aa4p-59,
+    0x1.2d285a6e4030bp+0, 0x1.0024754db41d5p-54,
+    0x1.2ecafa93e2f56p+0, 0x1.1ca0f45d52383p-56,
+    0x1.306fe0a31b715p+0, 0x1.6f46ad23182e4p-55,
+    0x1.32170fc4cd831p+0, 0x1.a9ce78e18047cp-55,
+    0x1.33c08b26416ffp+0, 0x1.32721843659a6p-54,
+    0x1.356c55f929ff1p+0, -0x1.b5cee5c4e4628p-55,
+    0x1.371a7373aa9cbp+0, -0x1.63aeabf42eae2p-54,
+    0x1.38cae6d05d866p+0, -0x1.e958d3c9904bdp-54,
+    0x1.3a7db34e59ff7p+0, -0x1.5e436d661f5e3p-56,
+    0x1.3c32dc313a8e5p+0, -0x1.efff8375d29c3p-54,
+    0x1.3dea64c123422p+0, 0x1.ada0911f09ebcp-55,
+    0x1.3fa4504ac801cp+0, -0x1.7d023f956f9f3p-54,
+    0x1.4160a21f72e2ap+0, -0x1.ef3691c309278p-58,
+    0x1.431f5d950a897p+0, -0x1.1c7dde35f7999p-55,
+    0x1.44e086061892dp+0, 0x1.89b7a04ef80d0p-59,
+    0x1.46a41ed1d0057p+0, 0x1.c944bd1648a76p-54,
+    0x1.486a2b5c13cd0p+0, 0x1.3c1a3b69062f0p-56,
+    0x1.4a32af0d7d3dep+0, 0x1.9cb62f3d1be56p-54,
+    0x1.4bfdad5362a27p+0, 0x1.d4397afec42e2p-56,
+    0x1.4dcb299fddd0dp+0, 0x1.8ecdbbc6a7833p-54,
+    0x1.4f9b2769d2ca7p+0, -0x1.4b309d25957e3p-54,
+    0x1.516daa2cf6642p+0, -0x1.f768569bd93efp-55,
+    0x1.5342b569d4f82p+0, -0x1.07abe1db13cadp-55,
+    0x1.551a4ca5d920fp+0, -0x1.d689cefede59bp-55,
+    0x1.56f4736b527dap+0, 0x1.9bb2c011d93adp-54,
+    0x1.58d12d497c7fdp+0, 0x1.295e15b9a1de8p-55,
+    0x1.5ab07dd485429p+0, 0x1.6324c054647adp-54,
+    0x1.5c9268a5946b7p+0, 0x1.c4b1b816986a2p-60,
+    0x1.5e76f15ad2148p+0, 0x1.ba6f93080e65ep-54,
+    0x1.605e1b976dc09p+0, -0x1.3e2429b56de47p-54,
+    0x1.6247eb03a5585p+0, -0x1.383c17e40b497p-54,
+    0x1.6434634ccc320p+0, -0x1.c483c759d8933p-55,
+    0x1.6623882552225p+0, -0x1.bb60987591c34p-54,
+    0x1.68155d44ca973p+0, 0x1.038ae44f73e65p-57,
+    0x1.6a09e667f3bcdp+0, -0x1.bdd3413b26456p-54,
+    0x1.6c012750bdabfp+0, -0x1.2895667ff0b0dp-56,
+    0x1.6dfb23c651a2fp+0, -0x1.bbe3a683c88abp-57,
+    0x1.6ff7df9519484p+0, -0x1.83c0f25860ef6p-55,
+    0x1.71f75e8ec5f74p+0, -0x1.16e4786887a99p-55,
+    0x1.73f9a48a58174p+0, -0x1.0a8d96c65d53cp-54,
+    0x1.75feb564267c9p+0, -0x1.0245957316dd3p-54,
+    0x1.780694fde5d3fp+0, 0x1.866b80a02162dp-54,
+    0x1.7a11473eb0187p+0, -0x1.41577ee04992fp-55,
+    0x1.7c1ed0130c132p+0, 0x1.f124cd1164dd6p-54,
+    0x1.7e2f336cf4e62p+0, 0x1.05d02ba15797ep-56,
+    0x1.80427543e1a12p+0, -0x1.27c86626d972bp-54,
+    0x1.82589994cce13p+0, -0x1.d4c1dd41532d8p-54,
+    0x1.8471a4623c7adp+0, -0x1.8d684a341cdfbp-55,
+    0x1.868d99b4492edp+0, -0x1.fc6f89bd4f6bap-54,
+    0x1.88ac7d98a6699p+0, 0x1.994c2f37cb53ap-54,
+    0x1.8ace5422aa0dbp+0, 0x1.6e9f156864b27p-54,
+    0x1.8cf3216b5448cp+0, -0x1.0d55e32e9e3aap-56,
+    0x1.8f1ae99157736p+0, 0x1.5cc13a2e3976cp-55,
+    0x1.9145b0b91ffc6p+0, -0x1.dd6792e582524p-54,
+    0x1.93737b0cdc5e5p+0, -0x1.75fc781b57ebcp-57,
+    0x1.95a44cbc8520fp+0, -0x1.64b7c96a5f039p-56,
+    0x1.97d829fde4e50p+0, -0x1.d185b7c1b85d1p-54,
+    0x1.9a0f170ca07bap+0, -0x1.173bd91cee632p-54,
+    0x1.9c49182a3f090p+0, 0x1.c7c46b071f2bep-56,
+    0x1.9e86319e32323p+0, 0x1.824ca78e64c6ep-56,
+    0x1.a0c667b5de565p+0, -0x1.359495d1cd533p-54,
+    0x1.a309bec4a2d33p+0, 0x1.6305c7ddc36abp-54,
+    0x1.a5503b23e255dp+0, -0x1.d2f6edb8d41e1p-54,
+    0x1.a799e1330b358p+0, 0x1.bcb7ecac563c7p-54,
+    0x1.a9e6b5579fdbfp+0, 0x1.0fac90ef7fd31p-54,
+    0x1.ac36bbfd3f37ap+0, -0x1.f9234cae76cd0p-55,
+    0x1.ae89f995ad3adp+0, 0x1.7a1cd345dcc81p-54,
+    0x1.b0e07298db666p+0, -0x1.bdef54c80e425p-54,
+    0x1.b33a2b84f15fbp+0, -0x1.2805e3084d708p-57,
+    0x1.b59728de5593ap+0, -0x1.c71dfbbba6de3p-54,
+    0x1.b7f76f2fb5e47p+0, -0x1.5584f7e54ac3bp-56,
+    0x1.ba5b030a1064ap+0, -0x1.efcd30e54292ep-54,
+    0x1.bcc1e904bc1d2p+0, 0x1.23dd07a2d9e84p-55,
+    0x1.bf2c25bd71e09p+0, -0x1.efdca3f6b9c73p-54,
+    0x1.c199bdd85529cp+0, 0x1.11065895048ddp-55,
+    0x1.c40ab5fffd07ap+0, 0x1.b4537e083c60ap-54,
+    0x1.c67f12e57d14bp+0, 0x1.2884dff483cadp-54,
+    0x1.c8f6d9406e7b5p+0, 0x1.1acbc48805c44p-56,
+    0x1.cb720dcef9069p+0, 0x1.503cbd1e949dbp-56,
+    0x1.cdf0b555dc3fap+0, -0x1.dd83b53829d72p-55,
+    0x1.d072d4a07897cp+0, -0x1.cbc3743797a9cp-54,
+    0x1.d2f87080d89f2p+0, -0x1.d487b719d8578p-54,
+    0x1.d5818dcfba487p+0, 0x1.2ed02d75b3707p-55,
+    0x1.d80e316c98398p+0, -0x1.11ec18beddfe8p-54,
+    0x1.da9e603db3285p+0, 0x1.c2300696db532p-54,
+    0x1.dd321f301b460p+0, 0x1.2da5778f018c3p-54,
+    0x1.dfc97337b9b5fp+0, -0x1.1a5cd4f184b5cp-54,
+    0x1.e264614f5a129p+0, -0x1.7b627817a1496p-54,
+    0x1.e502ee78b3ff6p+0, 0x1.39e8980a9cc8fp-55,
+    0x1.e7a51fbc74c83p+0, 0x1.2d522ca0c8de2p-54,
+    0x1.ea4afa2a490dap+0, -0x1.e9c23179c2893p-54,
+    0x1.ecf482d8e67f1p+0, -0x1.c93f3b411ad8cp-54,
+    0x1.efa1bee615a27p+0, 0x1.dc7f486a4b6b0p-54,
+    0x1.f252b376bba97p+0, 0x1.3a1a5bf0d8e43p-54,
+    0x1.f50765b6e4540p+0, 0x1.9d3e12dd8a18bp-54,
+    0x1.f7bfdad9cbe14p+0, -0x1.dbb12d006350ap-54,
+    0x1.fa7c1819e90d8p+0, 0x1.74853f3a5931ep-55,
+    0x1.fd3c22b8f71f1p+0, 0x1.2eb74966579e7p-57,
+};
+#define __LIBM_INVLN2N 0x1.71547652b82fep+7
+#define __LIBM_LN2HIN 0x1.62e42fef80000p-8
+#define __LIBM_LN2LON 0x1.1cf79abc9e3b4p-43
+const double __libm_log_tab[384] = {
+    0x1.734f000000000p+0, -0x1.7cc7d5db46106p-2, 0x1.8504b7974a96ap-56,
+    0x1.7137800000000p+0, -0x1.76fed9b946ea3p-2, 0x1.11b1580abecfcp-56,
+    0x1.6f26000000000p+0, -0x1.713e2fa46a15cp-2, 0x1.9367f5b039228p-56,
+    0x1.6d1a600000000p+0, -0x1.6b85ae0ffa3a2p-2, 0x1.457afe7d805f4p-56,
+    0x1.6b14800000000p+0, -0x1.65d529d4ccec9p-2, 0x1.78226331cc7c3p-56,
+    0x1.6914600000000p+0, -0x1.602cd0ef079a4p-2, 0x1.be5181f4abb22p-57,
+    0x1.6719e00000000p+0, -0x1.5a8c767bec7c8p-2, 0x1.fa3e2f7a0bd71p-57,
+    0x1.6524e00000000p+0, -0x1.54f3ebf7bbba6p-2, -0x1.ce48c1180a518p-56,
+    0x1.6335600000000p+0, -0x1.4f635d7ba8f6dp-2, 0x1.d98aa66eb818ep-56,
+    0x1.614b200000000p+0, -0x1.49da3dfbca2dcp-2, 0x1.525938e98c577p-56,
+    0x1.5f66400000000p+0, -0x1.4459148539e94p-2, -0x1.a9d26d1b38cd9p-57,
+    0x1.5d86600000000p+0, -0x1.3edef37c132bfp-2, -0x1.f09e8b771b02ap-57,
+    0x1.5babc00000000p+0, -0x1.396cbed9bb4ebp-2, -0x1.8b77ef61c867ep-56,
+    0x1.59d6000000000p+0, -0x1.3401852ae8981p-2, 0x1.065a33ca2032ap-57,
+    0x1.5805600000000p+0, -0x1.2e9e2b8e12286p-2, 0x1.e7dae5d9d17bep-58,
+    0x1.5639600000000p+0, -0x1.29415cf1835fdp-2, 0x1.4e3e6bfabe40fp-56,
+    0x1.5472400000000p+0, -0x1.23ebfe11e78e1p-2, 0x1.f3de8a7085d53p-56,
+    0x1.52afe00000000p+0, -0x1.1e9dd5b887933p-2, -0x1.974ca2427de23p-57,
+    0x1.50f2200000000p+0, -0x1.1956a8f9bb4b3p-2, -0x1.f40cfb7098c26p-57,
+    0x1.4f38e00000000p+0, -0x1.14163b33653a7p-2, 0x1.fb45792afbedbp-58,
+    0x1.4d84200000000p+0, -0x1.0edcb04b7470fp-2, 0x1.562e4c6cd70d7p-56,
+    0x1.4bd3e00000000p+0, -0x1.09aa2c6e6b88dp-2, -0x1.0254413425afdp-59,
+    0x1.4a27e00000000p+0, -0x1.047e0d8de4d93p-2, 0x1.933670679cc5dp-56,
+    0x1.4880400000000p+0, -0x1.feb1b23e9d5ecp-3, -0x1.1873a9b21601fp-61,
+    0x1.46dce00000000p+0, -0x1.f4749cb4df085p-3, 0x1.93eef6ac2639dp-57,
+    0x1.453d800000000p+0, -0x1.ea438bf041df1p-3, 0x1.f61c196e54cb3p-57,
+    0x1.43a2600000000p+0, -0x1.e02053e2321fdp-3, 0x1.327ef06af4b7fp-62,
+    0x1.420b400000000p+0, -0x1.d609a2f8fff9cp-3, 0x1.c904f373cc554p-57,
+    0x1.4078200000000p+0, -0x1.cbffb91db2116p-3, -0x1.436d1c6e0085ap-59,
+    0x1.3ee8e00000000p+0, -0x1.c20209317b832p-3, -0x1.cc1dae68e8eeep-58,
+    0x1.3d5d800000000p+0, -0x1.b810d10b7bd4ep-3, -0x1.e7df523482c90p-61,
+    0x1.3bd6000000000p+0, -0x1.ae2c4ef670d94p-3, -0x1.a7e55478b2b25p-57,
+    0x1.3a52400000000p+0, -0x1.a453f12e6a8f4p-3, -0x1.df00ce7029a50p-58,
+    0x1.38d2200000000p+0, -0x1.9a87225eb8cfep-3, -0x1.e266866e30675p-58,
+    0x1.3755a00000000p+0, -0x1.90c61c1fc2d99p-3, 0x1.e73bee28168bap-61,
+    0x1.35dce00000000p+0, -0x1.8711ebf50e37cp-3, -0x1.ac6b68262ca9ep-58,
+    0x1.3467800000000p+0, -0x1.7d6851caedf0cp-3, 0x1.0f8e646bb7907p-58,
+    0x1.32f5c00000000p+0, -0x1.73cb2d74fab04p-3, 0x1.570969391af86p-57,
+    0x1.3187600000000p+0, -0x1.6a390d2bb81f3p-3, -0x1.0db50df4477a9p-58,
+    0x1.301c800000000p+0, -0x1.60b2fe0b09332p-3, 0x1.5b3553e069b7bp-58,
+    0x1.2eb4e00000000p+0, -0x1.5737881017a89p-3, -0x1.36abb5405cf5cp-59,
+    0x1.2d50a00000000p+0, -0x1.4dc7b817bc1c7p-3, -0x1.6d82b87518f61p-57,
+    0x1.2bef800000000p+0, -0x1.44620fdc942f8p-3, 0x1.94968f3360738p-58,
+    0x1.2a91c00000000p+0, -0x1.3b0877757e328p-3, -0x1.66aa25b43aa50p-60,
+    0x1.2937200000000p+0, -0x1.31b96d53a496dp-3, 0x1.e288f53bb43b5p-57,
+    0x1.27dfa00000000p+0, -0x1.287523411a94cp-3, -0x1.9c57fffaf628ep-57,
+    0x1.268b200000000p+0, -0x1.1f3aecdf1f243p-3, 0x1.7cb7f49700b8ep-58,
+    0x1.2539c00000000p+0, -0x1.160bd924abac0p-3, 0x1.4507687f4f599p-57,
+    0x1.23eb600000000p+0, -0x1.0ce73a5cc4616p-3, -0x1.79e881e60d23bp-57,
+    0x1.22a0000000000p+0, -0x1.03cd40a51ac0dp-3, -0x1.2f3828ce0d1ffp-57,
+    0x1.2157800000000p+0, -0x1.f57a73d8f2413p-4, 0x1.c55b9fc18c896p-58,
+    0x1.2012000000000p+0, -0x1.e3706ee3047fbp-4, -0x1.09cb978023844p-58,
+    0x1.1ecf400000000p+0, -0x1.d179428218db2p-4, -0x1.9d48f9f667548p-59,
+    0x1.1d8f400000000p+0, -0x1.bf954569eff8fp-4, 0x1.1158e95114ebep-58,
+    0x1.1c52200000000p+0, -0x1.adc69be5a85e8p-4, 0x1.ae0d63da0005fp-59,
+    0x1.1b17c00000000p+0, -0x1.9c0bd4d4d1406p-4, -0x1.f8ef2518c8003p-59,
+    0x1.19e0000000000p+0, -0x1.8a6377a915c29p-4, 0x1.1296e6f9d7a43p-58,
+    0x1.18ab000000000p+0, -0x1.78cfaa63d66b3p-4, -0x1.a997db437f77bp-58,
+    0x1.1778a00000000p+0, -0x1.674ef19365971p-4, -0x1.94b9fb856049ep-60,
+    0x1.1648c00000000p+0, -0x1.55dfca50d47d2p-4, 0x1.6bdb6f9834577p-58,
+    0x1.151b800000000p+0, -0x1.44845c3dab9a5p-4, -0x1.a2ba7e1d59146p-59,
+    0x1.13f0e00000000p+0, -0x1.333cfc8181dc7p-4, 0x1.66c341b505597p-60,
+    0x1.12c8a00000000p+0, -0x1.220646c774d8dp-4, 0x1.5d50f5f4c5b7bp-63,
+    0x1.11a3000000000p+0, -0x1.10e4433cae711p-4, 0x1.a4a5a8d197786p-58,
+    0x1.107fa00000000p+0, -0x1.ffa34b1a8e537p-5, -0x1.774e283aabff9p-59,
+    0x1.0f5ec00000000p+0, -0x1.dda4f1c6471cap-5, -0x1.c5660baa3c6c0p-62,
+    0x1.0e40600000000p+0, -0x1.bbce1dc68da7fp-5, -0x1.e31b3f051399fp-60,
+    0x1.0d24400000000p+0, -0x1.9a17d7573c438p-5, 0x1.73dd1d7879a99p-59,
+    0x1.0c0a600000000p+0, -0x1.7882aba335841p-5, -0x1.61f59e5d37311p-59,
+    0x1.0af2e00000000p+0, -0x1.5712fec01e2a6p-5, 0x1.c18a148279e9dp-60,
+    0x1.09dda00000000p+0, -0x1.35c591a9ea95ap-5, 0x1.80f9d28572f68p-60,
+    0x1.08caa00000000p+0, -0x1.149af43fda634p-5, 0x1.1295d41375cbdp-59,
+    0x1.07b9e00000000p+0, -0x1.e7276e81141cfp-6, -0x1.f5de3d829d189p-61,
+    0x1.06ab400000000p+0, -0x1.a5590c8c0d5b7p-6, 0x1.9ece30e19c128p-61,
+    0x1.059ee00000000p+0, -0x1.63d3a38684b44p-6, 0x1.64e1d0dd6a4d1p-63,
+    0x1.0494800000000p+0, -0x1.2288a1fe3f207p-6, -0x1.4390bb05a4cf6p-60,
+    0x1.038c600000000p+0, -0x1.c311904c55f22p-7, -0x1.440ffe15d963bp-61,
+    0x1.0286400000000p+0, -0x1.418acf964625fp-7, -0x1.9bbc5ea9f3afbp-61,
+    0x1.0182400000000p+0, -0x1.811dc14581034p-8, -0x1.a7aa9f5298192p-65,
+    0x1.0000000000000p+0, 0x0.0p+0, 0x0.0p+0,
+    0x1.0000000000000p+0, 0x0.0p+0, 0x0.0p+0,
+    0x1.fa11c00000000p-1, 0x1.7dc725f817e07p-7, -0x1.09e69d9e68958p-62,
+    0x1.f631000000000p-1, 0x1.3ceba4346e1f5p-6, -0x1.fdb0a6e85a96dp-63,
+    0x1.f25f600000000p-1, 0x1.b9fc8e7af9b2ap-6, -0x1.0769577978678p-64,
+    0x1.ee9c600000000p-1, 0x1.1b0fa2924e399p-5, -0x1.8f4005494c35fp-60,
+    0x1.eae8000000000p-1, 0x1.58a63afc8f4d5p-5, -0x1.cdab1808380c7p-59,
+    0x1.e741a00000000p-1, 0x1.95c8deec9017cp-5, 0x1.f74d9e8bf5178p-59,
+    0x1.e3a9000000000p-1, 0x1.d27848adba792p-5, 0x1.6f9dab75c5c79p-61,
+    0x1.e01e000000000p-1, 0x1.075993598e4f1p-4, 0x1.80dcfdde71063p-59,
+    0x1.dca0000000000p-1, 0x1.254062f0a9417p-4, -0x1.af40c3a9bab6dp-64,
+    0x1.d92f200000000p-1, 0x1.42eddeea647a5p-4, -0x1.111347cfdbf75p-58,
+    0x1.d5cac00000000p-1, 0x1.6065d09375a56p-4, -0x1.3814b1955e043p-58,
+    0x1.d272c00000000p-1, 0x1.7da7c0d7b229fp-4, -0x1.ee00aed9aaf1ep-58,
+    0x1.cf26e00000000p-1, 0x1.9ab45762038c1p-4, 0x1.6fde3d5fa4c62p-58,
+    0x1.cbe6c00000000p-1, 0x1.b78d64bb15163p-4, 0x1.7de52e89c6a42p-61,
+    0x1.c8b2600000000p-1, 0x1.d4317066cb872p-4, -0x1.0d8df0db7f6b9p-59,
+    0x1.c589400000000p-1, 0x1.f0a3820117dd8p-4, 0x1.8809fd269f597p-58,
+    0x1.c26b400000000p-1, 0x1.0671aa2ca785fp-3, 0x1.57f2237cb18f0p-58,
+    0x1.bf58200000000p-1, 0x1.1478e5c6790e3p-3, -0x1.4f0eec9284866p-57,
+    0x1.bc4fc00000000p-1, 0x1.22675890a843cp-3, 0x1.fad691a30a5f1p-57,
+    0x1.b951e00000000p-1, 0x1.303d7e0e4806fp-3, 0x1.f4a83228ab024p-58,
+    0x1.b65e200000000p-1, 0x1.3dfc6d8ecd770p-3, 0x1.5f0d1aa9eb433p-60,
+    0x1.b374800000000p-1, 0x1.4ba38539a57c9p-3, 0x1.68a5f921a8633p-57,
+    0x1.b094a00000000p-1, 0x1.5933e81984084p-3, 0x1.43702d5941b5cp-59,
+    0x1.adbe800000000p-1, 0x1.66acfa272b2f5p-3, -0x1.0871ff8a9824dp-58,
+    0x1.aaf1c00000000p-1, 0x1.740fea54057fep-3, -0x1.aab9993e7431ap-58,
+    0x1.a82e600000000p-1, 0x1.815c229435a43p-3, 0x1.6883974419ebcp-59,
+    0x1.a574000000000p-1, 0x1.8e92dde888641p-3, -0x1.5402da5c23cbcp-57,
+    0x1.a2c2a00000000p-1, 0x1.9bb38c67e023ep-3, -0x1.a844bd993cb5ep-57,
+    0x1.a01a000000000p-1, 0x1.a8bed7c882f59p-3, -0x1.e8c223c36d496p-58,
+    0x1.9d79e00000000p-1, 0x1.b5b57068fd2dfp-3, -0x1.428d47ee5a91bp-57,
+    0x1.9ae2400000000p-1, 0x1.c296ce58c2d92p-3, -0x1.71e45b275fcbfp-57,
+    0x1.9852e00000000p-1, 0x1.cf63a9609e1c1p-3, -0x1.d9545b07aa632p-57,
+    0x1.95cba00000000p-1, 0x1.dc1c1e8ac0862p-3, -0x1.79a211437a5cbp-57,
+    0x1.934c600000000p-1, 0x1.e8c04daaa60c8p-3, 0x1.49ab2cf492927p-58,
+    0x1.90d4e00000000p-1, 0x1.f550fce4b991fp-3, 0x1.1fc7b9639fc17p-57,
+    0x1.8e65200000000p-1, 0x1.00e6d81ad5329p-2, -0x1.968a5367382b8p-58,
+    0x1.8bfce00000000p-1, 0x1.071b9abcd5c6ap-2, 0x1.e91550429e5d6p-57,
+    0x1.899c000000000p-1, 0x1.0d46dd79ac3cbp-2, 0x1.06872c81fe847p-57,
+    0x1.8742600000000p-1, 0x1.1368b8e93d20ap-2, -0x1.fcc473764820ep-56,
+    0x1.84f0000000000p-1, 0x1.1980f2dd42b6fp-2, 0x1.9de7c5bcf7bf3p-56,
+    0x1.82a4a00000000p-1, 0x1.1f8ffa248a2f3p-2, -0x1.49fdf99b6f5b1p-56,
+    0x1.8060000000000p-1, 0x1.2596410df963ap-2, -0x1.f442de36410f7p-59,
+    0x1.7e22400000000p-1, 0x1.2b933c2b8b615p-2, 0x1.e9000c8f89233p-58,
+    0x1.7beb200000000p-1, 0x1.3187605546561p-2, 0x1.c4e37ea6aa1a3p-58,
+    0x1.79baa00000000p-1, 0x1.3772786bfdaf5p-2, 0x1.25cd53567ab8cp-58,
+    0x1.7790800000000p-1, 0x1.3d54fd5c1f722p-2, -0x1.e326386a1c849p-56,
+    0x1.756ca00000000p-1, 0x1.432f13e04f0b7p-2, -0x1.51a743975b375p-57,
+};
+#define __LIBM_LN2HI 0x1.62e42fefa3800p-1
+#define __LIBM_LN2LO 0x1.ef35793c76730p-45
+#define __LIBM_INVLN2HI 0x1.71547652b82fep+0
+#define __LIBM_INVLN2LO 0x1.777d0ffda0d24p-56
+#define __LIBM_INVLN10HI 0x1.bcb7b1526e50ep-2
+#define __LIBM_INVLN10LO 0x1.95355baaafad3p-57
+#define __LIBM_LN2_HI 0x1.62e42fefa39efp-1
+#define __LIBM_LN2_LO 0x1.abc9e3b39803fp-56
+#define __LIBM_PIO2_1 0x1.921fb54400000p+0
+#define __LIBM_PIO2_2 0x1.0b4611a600000p-34
+#define __LIBM_PIO2_3 0x1.3198a2e000000p-69
+#define __LIBM_PIO2_4 0x1.b839a252049c1p-104
+#define __LIBM_PIO2HI 0x1.921fb54442d18p+0
+#define __LIBM_PIO2LO 0x1.1a62633145c07p-54
+#define __LIBM_PIHI 0x1.921fb54442d18p+1
+#define __LIBM_PILO 0x1.1a62633145c07p-53
+#define __LIBM_INVPIO2 0x1.45f306dc9c883p-1
+const int __libm_2opi[60] = {
+    0xa2f983, 0x6e4e44, 0x1529fc, 0x2757d1, 0xf534dd, 0xc0db62, 0x95993c, 0x439041,
+    0xfe5163, 0xabdebb, 0xc561b7, 0x246e3a, 0x424dd2, 0xe00649, 0x2eea09, 0xd1921c,
+    0xfe1deb, 0x1cb129, 0xa73ee8, 0x8235f5, 0x2ebb44, 0x84e99c, 0x7026b4, 0x5f7e41,
+    0x3991d6, 0x398353, 0x39f49c, 0x845f8b, 0xbdf928, 0x3b1ff8, 0x97ffde, 0x05980f,
+    0xef2f11, 0x8b5a0a, 0x6d1f6d, 0x367ecf, 0x27cb09, 0xb74f46, 0x3f669e, 0x5fea2d,
+    0x7527ba, 0xc7ebe5, 0xf17b3d, 0x0739f7, 0x8a5292, 0xea6bfb, 0x5fb11f, 0x8d5d08,
+    0x560330, 0x46fc7b, 0x6babf0, 0xcfbc20, 0x9af436, 0x1da9e3, 0x91615e, 0xe61b08,
+    0x659985, 0x5f14a0, 0x68408d, 0xffd880,
+};
+const double __libm_atan_tab[66] = {
+    0x0.0p+0, 0x0.0p+0,
+    0x1.ffd55bba97625p-6, -0x1.5ec431444912cp-60,
+    0x1.ff55bb72cfdeap-5, -0x1.c934d86d23f1dp-60,
+    0x1.7ee182602f10fp-4, -0x1.cfb654c0c3d98p-58,
+    0x1.fd5ba9aac2f6ep-4, -0x1.cd37686760c17p-59,
+    0x1.3d6eee8c6626cp-3, 0x1.61a3b0ce9281bp-57,
+    0x1.7b97b4bce5b02p-3, 0x1.347b0b4f881cap-58,
+    0x1.b90d7529260a2p-3, 0x1.17b10d2e0e5abp-61,
+    0x1.f5b75f92c80ddp-3, 0x1.8ab6e3cf7afbdp-57,
+    0x1.18bf5a30bf178p-2, 0x1.30ca4748b1bf9p-57,
+    0x1.362773707ebccp-2, -0x1.963a544b672d8p-57,
+    0x1.530ad9951cd4ap-2, -0x1.2566480884082p-57,
+    0x1.6f61941e4def1p-2, -0x1.c63aae6f6e918p-56,
+    0x1.8b24d394a1b25p-2, 0x1.b6d0ba3748fa8p-56,
+    0x1.a64eec3cc23fdp-2, -0x1.24dec1b50b7ffp-56,
+    0x1.c0db4c94ec9f0p-2, -0x1.cc1ce70934c34p-56,
+    0x1.dac670561bb4fp-2, 0x1.a2b7f222f65e2p-56,
+    0x1.f40dd0b541418p-2, -0x1.a3992dc382a23p-57,
+    0x1.0657e94db30d0p-1, -0x1.d5b495f6349e6p-56,
+    0x1.1255d9bfbd2a9p-1, -0x1.2bdaee1c0ee35p-58,
+    0x1.1e00babdefeb4p-1, -0x1.928df287a668fp-58,
+    0x1.2958e59308e31p-1, -0x1.09e73b0c6c087p-56,
+    0x1.345f01cce37bbp-1, 0x1.1021137c71102p-55,
+    0x1.3f13fb89e96f4p-1, 0x1.ecf8b492644f0p-56,
+    0x1.4978fa3269ee1p-1, 0x1.2419a87f2a458p-56,
+    0x1.538f57b89061fp-1, -0x1.1bb74abda520cp-55,
+    0x1.5d58987169b18p-1, 0x1.0028e4bc5e7cap-57,
+    0x1.66d663923e087p-1, -0x1.6ea6febe8bbbap-56,
+    0x1.700a7c5784634p-1, -0x1.8c34d25aadef6p-56,
+    0x1.78f6bbd5d315ep-1, 0x1.406a089803740p-55,
+    0x1.819d0b7158a4dp-1, -0x1.bf76229d3b917p-56,
+    0x1.89ff5ff57f1f8p-1, -0x1.55b9a5e177a1bp-55,
+    0x1.921fb54442d18p-1, 0x1.1a62633145c07p-55,
+};
+
+/* ---- helpers ---- */
+typedef union { double d; uint64_t u; } __libm_du;
+uint64_t __libm_bits(double x) { __libm_du v; v.d = x; return v.u; }
+double __libm_dbl(uint64_t u) { __libm_du v; v.u = u; return v.d; }
+double __libm_abs(double x) { return __libm_dbl(__libm_bits(x) & 0x7fffffffffffffffULL); }
+double __libm_inf(void) { return __libm_dbl(0x7ff0000000000000ULL); }
+double __libm_nan(void) { return __libm_dbl(0x7ff8000000000000ULL); }
+double __libm_with_sign(double x, double s) {      /* |x| with the sign of s */
+    return __libm_dbl((__libm_bits(x) & 0x7fffffffffffffffULL) | (__libm_bits(s) & 0x8000000000000000ULL));
+}
+double __libm_scale(double y, int k) {             /* y * 2^k, one rounding (a subnormal result) */
+    if (k > 1023) { y *= 0x1p1023; k -= 1023; if (k > 1023) { y *= 0x1p1023; k -= 1023; if (k > 1023) k = 1023; } }
+    else if (k < -1022) {
+        y *= 0x1p-969; k += 969;                              /* (2^-1022 * 2^53: still exact) */
+        if (k < -1022) { y *= 0x1p-969; k += 969; if (k < -1022) k = -1022; }
+    }
+    return y * __libm_dbl((uint64_t)(k + 1023) << 52);
+}
+/* a*b = p + e exactly (Dekker; no fused multiply-add, so the same everywhere) */
+void __libm_split(double a, double *hi, double *lo) {
+    double c = 134217729.0 * a, h = c - (c - a);
+    *hi = h; *lo = a - h;
+}
+double __libm_mul(double a, double b, double *e) {
+    double p = a * b, ah, al, bh, bl;
+    __libm_split(a, &ah, &al); __libm_split(b, &bh, &bl);
+    *e = ((ah * bh - p) + ah * bl + al * bh) + al * bl;
+    return p;
+}
+double __libm_sum(double a, double b, double *e) { /* a + b = s + e exactly */
+    double s = a + b, bb = s - a;
+    *e = (a - (s - bb)) + (b - bb);
+    return s;
+}
+
+/* ---- exp ---- */
+/* e^(x + xt) as 2^k * (hi + lo); xt small.  x within the range that doesn't overflow 2^k's exponent */
+int __libm_exp_parts(double x, double xt, double *hi, double *lo) {
+    double z = x * __LIBM_INVLN2N, kd = z + 0x1.8p52;
+    int64_t ki = (int64_t)(__libm_bits(kd) - __libm_bits(0x1.8p52));
+    kd -= 0x1.8p52;
+    double r = (x - kd * __LIBM_LN2HIN) + (xt - kd * __LIBM_LN2LON);
+    int j = (int)(ki & 127);
+    double p = r + r * r * (0.5 + r * (0x1.5555555555555p-3 + r * (0x1.5555555555555p-5 + r * (0x1.1111111111111p-7 + r * 0x1.6c16c16c16c17p-10))));
+    double t = __libm_exp_tab[2 * j];
+    *hi = t;
+    *lo = __libm_exp_tab[2 * j + 1] + t * p;
+    return (int)((ki - j) / 128);
+}
+double __libm_exp2x(double x, double xt) {         /* e^(x + xt), with overflow and underflow */
+    if (x > 710.0) return __libm_inf();
+    if (x < -746.0) return 0.0;
+    double h, l;
+    int k = __libm_exp_parts(x, xt, &h, &l);
+    return __libm_scale(h + l, k);
+}
+double __libm_exp(double x) {
+    if (x != x) return x + x;
+    if (__libm_abs(x) < 0x1p-54) return 1.0 + x;
+    return __libm_exp2x(x, 0.0);
+}
+double __libm_exp2(double x) {
+    if (x != x) return x + x;
+    if (x >= 1024.0) return __libm_inf();
+    if (x < -1075.0) return 0.0;
+    double kd = x * 128.0 + 0x1.8p52;                    /* x = k/128 + r, exactly */
+    int64_t ki = (int64_t)(__libm_bits(kd) - __libm_bits(0x1.8p52));
+    kd -= 0x1.8p52;
+    double r = x - kd * 0x1p-7;
+    int j = (int)(ki & 127);
+    double p = r * (0x1.62e42fefa39efp-1 + r * (0x1.ebfbdff82c58fp-3 + r * (0x1.c6b08d704a0cp-5 + r * (0x1.3b2ab6fba4e77p-7 + r * 0x1.5d87fe78a6731p-10))));
+    double t = __libm_exp_tab[2 * j];
+    return __libm_scale(t + (__libm_exp_tab[2 * j + 1] + t * p), (int)((ki - j) / 128));
+}
+double __libm_expm1_dd(double x, double *lo) {     /* e^x - 1 = hi + lo, |x| <= 40 */
+    double ax = __libm_abs(x);
+    if (ax < 0x1p-54) { *lo = 0; return x; }
+    if (ax <= 0.34657359027997264) {                     /* ln2/2: x + x^2/2 + ... */
+        double p = x * (0x1.5555555555555p-3 + x * (0x1.5555555555555p-5 + x * (0x1.1111111111111p-7 +
+                   x * (0x1.6c16c16c16c17p-10 + x * (0x1.a01a01a01a01ap-13 + x * (0x1.a01a01a01a01ap-16 +
+                   x * (0x1.71de3a556c734p-19 + x * (0x1.27e4fb7789f5cp-22 + x * (0x1.ae64567f544e4p-26 +
+                   x * (0x1.1eed8eff8d898p-29 + x * (0x1.6124613a86d09p-33 + x * 0x1.93974a8c07c9dp-37)))))))))));
+        double x2e, x2 = __libm_mul(x, x, &x2e), h = 0.5 * x2, s, e;
+        s = __libm_sum(x, h, &e);
+        double c = e + 0.5 * x2e + x2 * p, r = s + c;
+        *lo = (s - r) + c;
+        return r;
+    }
+    double h, l;
+    int k = __libm_exp_parts(x, 0.0, &h, &l);
+    double sh = __libm_scale(h, k), sl = __libm_scale(l, k), e, s = __libm_sum(sh, -1.0, &e);
+    double c = e + sl, r = s + c;
+    *lo = (s - r) + c;
+    return r;
+}
+double __libm_expm1(double x) {
+    if (x != x) return x + x;
+    if (__libm_abs(x) < 0x1p-54) return x;
+    if (x > 40.0) return __libm_exp(x);
+    if (x < -40.0) return -1.0;
+    double lo, hi = __libm_expm1_dd(x, &lo);
+    return hi + lo;
+}
+
+/* ---- log ---- */
+/* __libm_log(x) = hi + lo, |error| < 2^-68 |log x|, for finite x > 0 */
+double __libm_log_dd(double x, double *lo) {
+    uint64_t ix = __libm_bits(x);
+    int k = 0;
+    if (ix < 0x0010000000000000ULL) { ix = __libm_bits(x * 0x1p52); k = -52; }   /* subnormal */
+    uint64_t tmp = ix - 0x3fe6000000000000ULL;
+    int i = (int)((tmp >> 45) & 127);
+    k += (int)((int64_t)tmp >> 52);
+    double z = __libm_dbl(ix - (tmp & 0xfff0000000000000ULL));
+    double invc = __libm_log_tab[3 * i], lch = __libm_log_tab[3 * i + 1], lcl = __libm_log_tab[3 * i + 2];
+    double zh = __libm_dbl(__libm_bits(z) & 0xffffffffffe00000ULL), zl = z - zh;
+    double r1 = zh * invc - 1.0, r2 = zl * invc, re, r = __libm_sum(r1, r2, &re);
+    double r2e, rr = __libm_mul(r, r, &r2e);                           /* r^2 exactly */
+    double q = r * (0x1.5555555555555p-2 + r * (-0x1.0000000000000p-2 + r * (0x1.999999999999ap-3 + r * (-0x1.5555555555555p-3 + r * (0x1.2492492492492p-3 + r * (-0x1.0000000000000p-3 + r * (0x1.c71c71c71c71cp-4 + r * (-0x1.999999999999ap-4 + r * (0x1.745d1745d1746p-4 + r * (-0x1.5555555555555p-4))))))))));   /* r^3/3 - r^4/4 ... + r^12/12 (|r| < 1/128) */
+    double kd = (double)k, e1, e2, e3;
+    double w = __libm_sum(kd * __LIBM_LN2HI, lch, &e1);                 /* k ln2 + log c */
+    double s = __libm_sum(w, r, &e2);
+    double h2 = -0.5 * rr;
+    double t = __libm_sum(s, h2, &e3);
+    double low = e1 + e2 + e3 + re + kd * __LIBM_LN2LO + lcl - 0.5 * r2e + rr * q;
+    double hi = t + low;
+    *lo = (t - hi) + low;
+    return hi;
+}
+double __libm_log(double x) {
+    uint64_t ix = __libm_bits(x);
+    if (x != x) return x + x;
+    if (ix >> 63) return x == 0 ? -__libm_inf() : __libm_nan();
+    if (x == 0) return -__libm_inf();
+    if (ix >= 0x7ff0000000000000ULL) return x;
+    double lo, hi = __libm_log_dd(x, &lo);
+    return hi + lo;
+}
+double __libm_log_scaled(double x, double ch, double cl) {   /* __libm_log(x) * (ch + cl) */
+    uint64_t ix = __libm_bits(x);
+    if (x != x) return x + x;
+    if (ix >> 63) return x == 0 ? -__libm_inf() : __libm_nan();
+    if (x == 0) return -__libm_inf();
+    if (ix >= 0x7ff0000000000000ULL) return x;
+    double lo, hi = __libm_log_dd(x, &lo), e, p = __libm_mul(hi, ch, &e);
+    return p + (e + hi * cl + lo * ch);
+}
+double __libm_log2(double x) { return __libm_log_scaled(x, __LIBM_INVLN2HI, __LIBM_INVLN2LO); }
+double __libm_log10(double x) { return __libm_log_scaled(x, __LIBM_INVLN10HI, __LIBM_INVLN10LO); }
+double __libm_log1p_dd(double ah, double al, double *lo) {   /* __libm_log(1 + ah + al), 1 + a > 0 finite */
+    double c, u = __libm_sum(1.0, ah, &c);
+    c += al;
+    double l, h = __libm_log_dd(u, &l), t = l + c / u, r = h + t;
+    *lo = (h - r) + t;
+    return r;
+}
+double __libm_log1p(double x) {
+    if (x != x) return x + x;
+    if (x == -1.0) return -__libm_inf();
+    if (x < -1.0) return __libm_nan();
+    if (__libm_abs(x) < 0x1p-54) return x;
+    if (x > 0x1p53) return __libm_log(x);
+    if (x == __libm_inf()) return x;
+    double u = 1.0 + x, c = x - (u - 1.0);                /* 1 + x = u + c exactly */
+    double lo, hi = __libm_log_dd(u, &lo);
+    return hi + (lo + c / u);
+}
+
+/* ---- pow ---- */
+int __libm_int_kind(double y) {                   /* 0: not an integer, 1: odd, 2: even */
+    double ay = __libm_abs(y);
+    if (ay >= 0x1p53) return 2;
+    if (ay < 1.0) return y == 0 ? 2 : 0;
+    double t = (ay + 0x1p52) - 0x1p52;                   /* (rounded to an integer) */
+    if (t != ay) return 0;
+    return ((int64_t)ay & 1) ? 1 : 2;
+}
+double __libm_pow(double x, double y) {
+    if (y == 0) return 1.0;
+    if (x == 1.0) return 1.0;
+    if (x != x || y != y) return x + y;
+    double ax = __libm_abs(x), ay = __libm_abs(y), inf = __libm_inf();
+    if (ay == inf) {
+        if (ax == 1.0) return 1.0;
+        return (ax < 1.0) == (y > 0) ? 0.0 : inf;
+    }
+    int yk = __libm_int_kind(y), neg = (__libm_bits(x) >> 63) && yk == 1;
+    if (x == 0 || ax == inf) {                           /* +-0, +-inf */
+        double r = (x == 0) == (y < 0) ? inf : 0.0;
+        return neg ? -r : r;
+    }
+    if (__libm_bits(x) >> 63 && yk == 0) return __libm_nan();
+    double ll, lh = __libm_log_dd(ax, &ll), pe, ph = __libm_mul(y, lh, &pe);
+    double pl = pe + y * ll, r;
+    r = __libm_exp2x(ph, pl);
+    return neg ? -r : r;
+}
+
+/* ---- sin, cos, tan ---- */
+/* x - n pi/2 = hi + lo, |hi| <= ~pi/4; returns n mod 4 (x finite) */
+int __libm_rem_pio2(double x, double *lo, double *hi) {
+    double ax = __libm_abs(x);
+    if (ax <= 0x1.921fb54442d18p-1) { *hi = x; *lo = 0; return 0; }
+    if (ax < 0x1.921fb54442d18p20) {                     /* n < 2^20: pi/2 in 4 parts, 152 bits */
+        double nd = (x * __LIBM_INVPIO2 + 0x1.8p52) - 0x1.8p52;
+        int n = (int)nd;
+        double a = x - nd * __LIBM_PIO2_1, b = nd * __LIBM_PIO2_2, c = nd * __LIBM_PIO2_3, d = nd * __LIBM_PIO2_4;
+        double e1, e2, s1 = __libm_sum(a, -b, &e1), s2 = __libm_sum(s1, -c, &e2);
+        double t = (e1 + e2) - d, h = s2 + t;
+        *lo = (s2 - h) + t;
+        *hi = h;
+        return n & 3;
+    }
+    /* Payne-Hanek: x = m 2^ex, x * 2/pi mod 4 from the bits of 2/pi that matter */
+    uint64_t ix = __libm_bits(ax);
+    int ex = (int)((ix >> 52) & 0x7ff) - 1075;
+    uint64_t m = (ix & 0x000fffffffffffffULL) | 0x0010000000000000ULL;
+    int i0 = ex - 2 > 0 ? (ex - 2) / 24 : 0, L = 9;
+    uint64_t m0 = m & 0xffffff, m1 = (m >> 24) & 0xffffff, m2 = m >> 48;
+    uint64_t acc[12];                                     /* P = m * W in 24-bit limbs, acc[0] the lowest */
+    for (int t = 0; t < 12; t++) acc[t] = 0;
+    for (int t = 0; t < L; t++) {
+        uint64_t w = (uint64_t)__libm_2opi[i0 + t];
+        int pos = L - 1 - t;
+        acc[pos] += m0 * w; acc[pos + 1] += m1 * w; acc[pos + 2] += m2 * w;
+    }
+    for (int t = 0; t < 11; t++) { acc[t + 1] += acc[t] >> 24; acc[t] &= 0xffffff; }
+    /* P has s fraction bits; s = 24 (i0 + L) - ex */
+    int s = 24 * (i0 + L) - ex;
+    int q = s / 24, rbits = s % 24;                      /* the point is rbits into limb q */
+    /* integer part mod 4: bits s and s+1 */
+    uint64_t intpart = (acc[q] >> rbits) | (q + 1 < 12 ? acc[q + 1] << (24 - rbits) : 0);
+    int n = (int)(intpart & 3);
+    /* fraction limbs, 24 bits each, most significant first */
+    uint64_t fr[10];
+    int nf = 0;
+    uint64_t below = acc[q] & ((1ULL << rbits) - 1);     /* the rbits under the point in limb q */
+    for (int t = q - 1; t >= 0 && nf < 10; t--) {
+        fr[nf++] = ((below << (24 - rbits)) | (acc[t] >> rbits)) & 0xffffff;
+        below = acc[t] & ((1ULL << rbits) - 1);
+    }
+    if (nf < 10) fr[nf++] = (below << (24 - rbits)) & 0xffffff;
+    int negf = 0;
+    if (fr[0] & 0x800000) {                              /* >= 1/2: n + 1, f - 1 */
+        n = (n + 1) & 3; negf = 1;
+        uint64_t carry = 1;                               /* 1 - f: each limb complemented, plus 1 at the end */
+        for (int t = nf - 1; t >= 0; t--) {
+            uint64_t v = (0xffffff - fr[t]) + carry;
+            carry = v >> 24;
+            fr[t] = v & 0xffffff;
+        }
+    }
+    double fh = 0, fl = 0;                                 /* f as a double-double, least significant first */
+    for (int t = nf - 1; t >= 0; t--) {
+        fh *= 0x1p-24; fl *= 0x1p-24;
+        double e, sum = __libm_sum((double)fr[t] * 0x1p-24, fh, &e);
+        fh = sum; fl += e;
+    }
+    double h0 = fh + fl; fl = (fh - h0) + fl; fh = h0;
+    double pe, ph = __libm_mul(fh, __LIBM_PIO2HI, &pe);  /* times pi/2 */
+    double pl = pe + fh * __LIBM_PIO2LO + fl * __LIBM_PIO2HI;
+    double h = ph + pl, l = (ph - h) + pl;
+    if (negf) { h = -h; l = -l; }
+    if (x < 0) { h = -h; l = -l; n = (4 - n) & 3; }
+    *hi = h; *lo = l;
+    return n;
+}
+double __libm_sin_k(double y, double yl, double *lo) {   /* __libm_sin(y + yl), |y| <= pi/4 */
+    double z = y * y;
+    double p = z * (-0x1.5555555555555p-3 + z * (0x1.1111111111111p-7 + z * (-0x1.a01a01a01a01ap-13 +
+               z * (0x1.71de3a556c734p-19 + z * (-0x1.ae64567f544e4p-26 + z * (0x1.6124613a86d09p-33 +
+               z * (-0x1.ae7f3e733b81fp-41 + z * 0x1.952c77030ad4ap-49)))))));
+    double t = y * p + yl * (1.0 - 0.5 * z), h = y + t;
+    if (lo) *lo = (y - h) + t;
+    return h;
+}
+double __libm_cos_k(double y, double yl, double *lo) {   /* __libm_cos(y + yl), |y| <= pi/4 */
+    double ze, z = __libm_mul(y, y, &ze);
+    double q = 0x1.5555555555555p-5 + z * (-0x1.6c16c16c16c17p-10 + z * (0x1.a01a01a01a01ap-16 +
+               z * (-0x1.27e4fb7789f5cp-22 + z * (0x1.1eed8eff8d898p-29 + z * (-0x1.93974a8c07c9dp-37 +
+               z * (0x1.ae7f3e733b81fp-45 + z * -0x1.6827863b97d97p-53))))));
+    double hz = 0.5 * z, w = 1.0 - hz;
+    double t = ((1.0 - w) - hz) - 0.5 * ze + (z * z * q - y * yl), h = w + t;
+    if (lo) *lo = (w - h) + t;
+    return h;
+}
+double __libm_sin(double x) {
+    if (x == 0 || x != x) return x + x * 0;
+    if (__libm_abs(x) == __libm_inf()) return __libm_nan();
+    double yl, y; int n = __libm_rem_pio2(x, &yl, &y);
+    switch (n) {
+    case 0: return __libm_sin_k(y, yl, 0);
+    case 1: return __libm_cos_k(y, yl, 0);
+    case 2: return -__libm_sin_k(y, yl, 0);
+    default: return -__libm_cos_k(y, yl, 0);
+    }
+}
+double __libm_cos(double x) {
+    if (x != x) return x + x;
+    if (__libm_abs(x) == __libm_inf()) return __libm_nan();
+    double yl, y; int n = __libm_rem_pio2(x, &yl, &y);
+    switch (n) {
+    case 0: return __libm_cos_k(y, yl, 0);
+    case 1: return -__libm_sin_k(y, yl, 0);
+    case 2: return -__libm_cos_k(y, yl, 0);
+    default: return __libm_sin_k(y, yl, 0);
+    }
+}
+double __libm_div_dd(double ah, double al, double bh, double bl) {   /* (ah + al) / (bh + bl) */
+    double q = ah / bh, e, p = __libm_mul(q, bh, &e);
+    double r = ((ah - p) - e) + al - q * bl;
+    return q + r / bh;
+}
+double __libm_tan(double x) {
+    if (x == 0 || x != x) return x + x * 0;
+    if (__libm_abs(x) == __libm_inf()) return __libm_nan();
+    double yl, y; int n = __libm_rem_pio2(x, &yl, &y);
+    double sl, sh = __libm_sin_k(y, yl, &sl), cl, ch = __libm_cos_k(y, yl, &cl);
+    return n & 1 ? -__libm_div_dd(ch, cl, sh, sl) : __libm_div_dd(sh, sl, ch, cl);
+}
+
+/* ---- atan, atan2, asin, acos ---- */
+/* __libm_atan(u + ul) for 0 <= u <= 1, as hi + lo */
+double __libm_atan_core(double u, double ul, double *lo) {
+    int i = (int)(u * 32.0 + 0.5);
+    if (i == 0) {                                        /* __libm_atan(u) = u - u^3/3 + ... */
+        double t2 = u * u, p = u * t2 * (-0x1.5555555555555p-2 + t2 * (0x1.999999999999ap-3 + t2 * (-0x1.2492492492492p-3 +
+                   t2 * (0x1.c71c71c71c71cp-4 + t2 * (-0x1.745d1745d1746p-4 + t2 * 0x1.3b13b13b13b14p-4)))));
+        double c = ul + p, h = u + c;
+        *lo = (u - h) + c;
+        return h;
+    }
+    double c = i * 0x1p-5;
+    double num = (u - c) + ul;                           /* (u - c exact) */
+    double pe, ph = __libm_mul(u, c, &pe);
+    double dh = 1.0 + ph, dl = ((1.0 - dh) + ph) + pe + ul * c;
+    double t = __libm_div_dd(num, 0, dh, dl);
+    double t2 = t * t;
+    double p = t * t2 * (-0x1.5555555555555p-2 + t2 * (0x1.999999999999ap-3 + t2 * (-0x1.2492492492492p-3 +
+               t2 * (0x1.c71c71c71c71cp-4 + t2 * (-0x1.745d1745d1746p-4 + t2 * 0x1.3b13b13b13b14p-4)))));
+    double ah = __libm_atan_tab[2 * i], e, s = __libm_sum(ah, t, &e);
+    double l = e + __libm_atan_tab[2 * i + 1] + p, h = s + l;
+    *lo = (s - h) + l;
+    return h;
+}
+/* __libm_atan2(y, x) for y >= 0 given as double-doubles; x any sign */
+double __libm_atan2_dd(double yh, double yl, double xh, double xl) {
+    double ay = yh, ax = __libm_abs(xh), axl = xh < 0 ? -xl : xl, rh, rl, e;
+    if (ay <= ax) {                                      /* __libm_atan(y/x), y/x = q + ql */
+        double q = ay / ax, me, m = __libm_mul(q, ax, &me);
+        double ql = (((ay - m) - me) + yl - q * axl) / ax;
+        rh = __libm_atan_core(q, ql, &rl);
+    } else {                                             /* pi/2 - __libm_atan(x/y) */
+        double q = ax / ay, me, m = __libm_mul(q, ay, &me);
+        double ql = (((ax - m) - me) + axl - q * yl) / ay;
+        double al, ah = __libm_atan_core(q, ql, &al);
+        rh = __libm_sum(__LIBM_PIO2HI, -ah, &e);
+        rl = e + __LIBM_PIO2LO - al;
+    }
+    if (__libm_bits(xh) >> 63) {                         /* x < 0: pi - r */
+        double s = __libm_sum(__LIBM_PIHI, -rh, &e);
+        return s + (e + __LIBM_PILO - rl);
+    }
+    return rh + rl;
+}
+double __libm_atan(double x) {
+    if (x != x) return x + x;
+    double ax = __libm_abs(x), r;
+    if (ax < 0x1p-27) return x;
+    if (ax > 0x1p60) r = __LIBM_PIO2HI + __LIBM_PIO2LO;
+    else if (ax <= 1.0) { double l, h = __libm_atan_core(ax, 0, &l); r = h + l; }
+    else {
+        double v = 1.0 / ax, m, me; m = __libm_mul(v, ax, &me);
+        double vl = ((1.0 - m) - me) / ax, l, h = __libm_atan_core(v, vl, &l), e, s = __libm_sum(__LIBM_PIO2HI, -h, &e);
+        r = s + (e + __LIBM_PIO2LO - l);
+    }
+    return x < 0 ? -r : r;
+}
+double __libm_atan2(double y, double x) {
+    if (x != x || y != y) return x + y;
+    double inf = __libm_inf(), ay = __libm_abs(y), ax = __libm_abs(x), r;
+    int xneg = (int)(__libm_bits(x) >> 63);
+    if (ay == 0) r = xneg ? __LIBM_PIHI + __LIBM_PILO : 0.0;
+    else if (ax == inf) r = ay == inf ? (xneg ? 3 * (__LIBM_PIHI / 4) : __LIBM_PIHI / 4) : (xneg ? __LIBM_PIHI + __LIBM_PILO : 0.0);
+    else if (ay == inf || ax == 0) r = __LIBM_PIO2HI + __LIBM_PIO2LO;
+    else {
+        int ey = (int)((__libm_bits(ay) >> 52) & 0x7ff), exx = (int)((__libm_bits(ax) >> 52) & 0x7ff);
+        if (ey - exx > 60) r = __LIBM_PIO2HI + __LIBM_PIO2LO;
+        else if (exx - ey > 60 && !xneg) r = ay / ax;   /* tiny: __libm_atan(q) = q */
+        else {
+            int big = ey > exx ? ey : exx;              /* scale both into a safe range */
+            if (big > 1500 || big < 600) { int k = 1023 - big; ay = __libm_scale(ay, k); ax = __libm_scale(ax, k); }
+            r = __libm_atan2_dd(ay, 0, xneg ? -ax : ax, 0);
+        }
+    }
+    return __libm_bits(y) >> 63 ? -r : r;
+}
+double __libm_sqrt1mx2(double x, double *lo) {   /* sqrt(1 - x^2) as hi + lo, |x| <= 1 */
+    double xe, x2 = __libm_mul(x, x, &xe), e, d = __libm_sum(1.0, -x2, &e);
+    double dl = e - xe, dh = d + dl; dl = (d - dh) + dl;
+    if (dh <= 0) { *lo = 0; return 0; }
+    double s = sqrt(dh), se, ss = __libm_mul(s, s, &se);
+    *lo = ((dh - ss) - se + dl) / (2 * s);
+    return s;
+}
+double __libm_asin(double x) {
+    if (x != x) return x + x;
+    double ax = __libm_abs(x);
+    if (ax > 1.0) return __libm_nan();
+    if (ax < 0x1p-27) return x;
+    double cl, c = __libm_sqrt1mx2(ax, &cl), r = __libm_atan2_dd(ax, 0, c, cl);
+    return x < 0 ? -r : r;
+}
+double __libm_acos(double x) {
+    if (x != x) return x + x;
+    double ax = __libm_abs(x);
+    if (ax > 1.0) return __libm_nan();
+    double sl, s = __libm_sqrt1mx2(ax, &sl);
+    return __libm_atan2_dd(s, sl, x, 0);
+}
+
+/* ---- hyperbolic ---- */
+double __libm_sqrt_dd(double h, double l, double *lo) {   /* sqrt(h + l), h >= 0 */
+    if (h <= 0) { *lo = 0; return 0; }
+    double s = sqrt(h), e, ss = __libm_mul(s, s, &e), c = ((h - ss) - e + l) / (2 * s), r = s + c;
+    *lo = (s - r) + c;
+    return r;
+}
+double __libm_add_dd(double ah, double al, double bh, double bl, double *lo) {
+    double e, s = __libm_sum(ah, bh, &e), c = e + al + bl, r = s + c;
+    *lo = (s - r) + c;
+    return r;
+}
+double __libm_ddiv(double ah, double al, double bh, double bl, double *lo) {   /* (a) / (b) as hi + lo */
+    double q = ah / bh, e, p = __libm_mul(q, bh, &e), c = (((ah - p) - e) + al - q * bl) / bh, r = q + c;
+    *lo = (q - r) + c;
+    return r;
+}
+double __libm_sinh(double x) {
+    if (x != x) return x + x;
+    double ax = __libm_abs(x), r;
+    if (ax < 0x1p-28) return x;
+    if (ax < 22.0) {                                     /* (t + t/(1 + t)) / 2, t = e^|x| - 1 */
+        double tl, t = __libm_expm1_dd(ax, &tl), wl, w = __libm_add_dd(1.0, 0, t, tl, &wl);
+        double ql, q = __libm_ddiv(t, tl, w, wl, &ql), sl, s = __libm_add_dd(t, tl, q, ql, &sl);
+        r = 0.5 * (s + sl);
+    } else if (ax < 709.782712893384) r = 0.5 * __libm_exp(ax);
+    else if (ax == __libm_inf()) r = ax;
+    else { double w = __libm_exp(0.5 * ax); r = (0.5 * w) * w; }
+    return x < 0 ? -r : r;
+}
+double __libm_cosh(double x) {
+    if (x != x) return x + x;
+    double ax = __libm_abs(x);
+    if (ax < 0x1p-27) return 1.0;
+    if (ax < 22.0) {                                     /* 1 + t^2 / (2 (1 + t)) */
+        double tl, t = __libm_expm1_dd(ax, &tl), wl, w = __libm_add_dd(1.0, 0, t, tl, &wl);
+        double ue, u = __libm_mul(t, t, &ue), ul = ue + 2 * t * tl;
+        double vl, v = __libm_ddiv(u, ul, 2 * w, 2 * wl, &vl), e, s = __libm_sum(1.0, v, &e);
+        return s + (e + vl);
+    }
+    if (ax < 709.782712893384) return 0.5 * __libm_exp(ax);
+    if (ax == __libm_inf()) return ax;
+    double w = __libm_exp(0.5 * ax);
+    return (0.5 * w) * w;
+}
+double __libm_tanh(double x) {
+    if (x != x) return x + x;
+    double ax = __libm_abs(x), z;
+    if (ax < 0x1p-55) return x;
+    if (ax < 22.0) {                                     /* t / (t + 2), t = e^(2|x|) - 1 */
+        double tl, t = __libm_expm1_dd(2.0 * ax, &tl), dl, d = __libm_add_dd(t, tl, 2.0, 0, &dl), ql, q = __libm_ddiv(t, tl, d, dl, &ql);
+        z = q + ql;
+    } else z = 1.0;
+    return x < 0 ? -z : z;
+}
+double __libm_asinh(double x) {
+    if (x != x) return x + x;
+    double ax = __libm_abs(x), r;
+    if (ax < 0x1p-28) return x;
+    if (ax == __libm_inf()) return x;
+    if (ax > 0x1p28) r = __libm_log(ax) + __LIBM_LN2_HI;
+    else if (ax > 2.0) {                                 /* __libm_log(2|x| + 1/(sqrt(x^2 + 1) + |x|)) */
+        double e, a = __libm_sum(2.0 * ax, 1.0 / (sqrt(ax * ax + 1.0) + ax), &e), l, h = __libm_log_dd(a, &l);
+        r = h + (l + e / a);
+    } else {                                             /* __libm_log1p(|x| + x^2 / (1 + sqrt(1 + x^2))) */
+        double te, t = __libm_mul(ax, ax, &te), ul, u = __libm_add_dd(1.0, 0, t, te, &ul), sl, s = __libm_sqrt_dd(u, ul, &sl);
+        double dl, d = __libm_add_dd(1.0, 0, s, sl, &dl), ql, q = __libm_ddiv(t, te, d, dl, &ql), al, a = __libm_add_dd(ax, 0, q, ql, &al);
+        double l, h = __libm_log1p_dd(a, al, &l);
+        r = h + l;
+    }
+    return x < 0 ? -r : r;
+}
+double __libm_acosh(double x) {
+    if (x != x) return x + x;
+    if (x < 1.0) return __libm_nan();
+    if (x == __libm_inf()) return x;
+    if (x > 0x1p28) return __libm_log(x) + __LIBM_LN2_HI;
+    if (x > 2.0) {                                       /* __libm_log(2x - 1/(x + sqrt(x^2 - 1))) */
+        double e, a = __libm_sum(2.0 * x, -1.0 / (x + sqrt(x * x - 1.0)), &e), l, h = __libm_log_dd(a, &l);
+        return h + (l + e / a);
+    }
+    double t = x - 1.0;                                  /* __libm_log1p(t + sqrt(2t + t^2)), t = x - 1 exactly */
+    double ue, u = __libm_mul(t, t, &ue), vl, v = __libm_add_dd(2.0 * t, 0, u, ue, &vl), sl, s = __libm_sqrt_dd(v, vl, &sl);
+    double al, a = __libm_add_dd(t, 0, s, sl, &al), l, h = __libm_log1p_dd(a, al, &l);
+    return h + l;
+}
+double __libm_atanh(double x) {
+    if (x != x) return x + x;
+    double ax = __libm_abs(x);
+    if (ax > 1.0) return __libm_nan();
+    if (ax == 1.0) return x < 0 ? -__libm_inf() : __libm_inf();
+    if (ax < 0x1p-28) return x;
+    double dl, d = __libm_add_dd(1.0, 0, -ax, 0, &dl), ql, q = __libm_ddiv(2.0 * ax, 0, d, dl, &ql);   /* __libm_log1p(2|x| / (1 - |x|)) / 2 */
+    double l, h = __libm_log1p_dd(q, ql, &l), r = 0.5 * (h + l);
+    return x < 0 ? -r : r;
+}
+
+/* ---- cbrt, hypot ---- */
+double __libm_cbrt(double x) {
+    if (x != x || x == 0 || __libm_abs(x) == __libm_inf()) return x + x;
+    double ax = __libm_abs(x);
+    int k = 0;
+    if (ax < 0x1p-1000) { ax *= 0x1p300; k = -100; }
+    else if (ax > 0x1p1000) { ax *= 0x1p-300; k = 100; }
+    uint64_t hx = __libm_bits(ax) >> 32;
+    double t = __libm_dbl((uint64_t)(hx / 3 + 715094163) << 32);   /* 5 bits */
+    for (int i = 0; i < 3; i++) { double t3 = t * t * t; t = t * ((t3 + 2.0 * ax) / (2.0 * t3 + ax)); }   /* Halley */
+    t = __libm_dbl((__libm_bits(t) + 0x80000000ULL) & 0xffffffffc0000000ULL);   /* 23 bits, so t*t is exact */
+    double s = t * t, r = ax / s, w = t + t;
+    r = (r - t) / (w + r);
+    t = t + t * r;
+    t = __libm_scale(t, k);
+    return x < 0 ? -t : t;
+}
+double __libm_hypot(double x, double y) {
+    double ax = __libm_abs(x), ay = __libm_abs(y), inf = __libm_inf();
+    if (ax == inf || ay == inf) return inf;
+    if (x != x || y != y) return x + y;
+    if (ax < ay) { double t = ax; ax = ay; ay = t; }
+    if (ay == 0) return ax;
+    int ex = (int)((__libm_bits(ax) >> 52) & 0x7ff), ey = (int)((__libm_bits(ay) >> 52) & 0x7ff);
+    if (ex - ey > 60) return ax + ay;
+    int k = 0;
+    if (ex > 1023 + 500) { ax = __libm_scale(ax, -600); ay = __libm_scale(ay, -600); k = 600; }
+    else if (ey < 1023 - 500) { ax = __libm_scale(ax, 600); ay = __libm_scale(ay, 600); k = -600; }
+    double xe, x2 = __libm_mul(ax, ax, &xe), ye, y2 = __libm_mul(ay, ay, &ye), e, s = __libm_sum(x2, y2, &e);
+    double sl = e + xe + ye, sh = s + sl; sl = (s - sh) + sl;
+    double r = sqrt(sh), re, rr = __libm_mul(r, r, &re);
+    r = r + ((sh - rr) - re + sl) / (2 * r);
+    return __libm_scale(r, k);
+}
+
+/* ---- erf, erfc ---- */
+double __libm_erfc_G(double x, double *lo) {     /* __libm_erfc(x) e^(x^2), 0.75 <= x < 10, as hi + lo */
+    if (x < 1.25) { double u = x - 0x1.0000000000000p+0; double t_ = u * (-0x1.17c4e3f17c050p-2 + u * (0x1.3c27283c32c9ep-3 + u * (-0x1.44837f8906fbap-4 + u * (0x1.33cad0ef68078p-5 + u * (-0x1.10fcf1b55ebcdp-6 + u * (0x1.c8cb9570457c7p-8 + u * (-0x1.6af2653d4b73bp-9 + u * (0x1.1352770df6c59p-10 + u * (-0x1.90823b7243782p-12 + u * (0x1.184101c3813a8p-13 + u * (-0x1.7aa026fb393b1p-15 + u * (0x1.f9b9bcb7c7007p-17 + u * (-0x1.402bf227feaf2p-18))))))))))))) + 0x1.b392443114f5dp-58, h_ = 0x1.b5d8780f956b2p-2 + t_; *lo = (0x1.b5d8780f956b2p-2 - h_) + t_; return h_; }
+    if (x < 2) { double u = x - 0x1.a000000000000p+0; double t_ = u * (-0x1.2b11e6959934dp-3 + u * (0x1.0a15ac2adab35p-4 + u * (-0x1.ba018e64278acp-6 + u * (0x1.5a142948a96d0p-7 + u * (-0x1.014eae28d0450p-8 + u * (0x1.6d609f6b58f9fp-10 + u * (-0x1.f1b43be885071p-12 + u * (0x1.465ecc645afacp-13 + u * (-0x1.9d62df8acc348p-15 + u * (0x1.fafd4f8a3cc0bp-17 + u * (-0x1.2d7e8d1a33abcp-18 + u * (0x1.5ceba066057b1p-20 + u * (-0x1.9927ecc2742adp-22 + u * (0x1.c10979c4f1d83p-24)))))))))))))) + -0x1.88eb8ebfdccaep-56, h_ = 0x1.3583f6644327bp-2 + t_; *lo = (0x1.3583f6644327bp-2 - h_) + t_; return h_; }
+    if (x < 3) { double u = x - 0x1.4000000000000p+1; double t_ = u * (-0x1.3086d7f01ac89p-4 + u * (0x1.98958a7a8e4a6p-6 + u * (-0x1.0632076808c92p-7 + u * (0x1.435c04e206cd2p-9 + u * (-0x1.809ce8ae42cf9p-11 + u * (0x1.ba8a67d269207p-13 + u * (-0x1.edd4201bab49dp-15 + u * (0x1.0bcba18a8f4b3p-16 + u * (-0x1.1ad21df850abdp-18 + u * (0x1.2350e5ea264dfp-20 + u * (-0x1.24bbed0b3392dp-22 + u * (0x1.200cd85731b89p-24 + u * (-0x1.247092d91b604p-26 + u * (0x1.1395650bd6106p-28)))))))))))))) + -0x1.9f40bca142466p-58, h_ = 0x1.afbb3f3b7343bp-3 + t_; *lo = (0x1.afbb3f3b7343bp-3 - h_) + t_; return h_; }
+    if (x < 4.5) { double u = x - 0x1.e000000000000p+1; double t_ = u * (-0x1.2aa6503acda11p-5 + u * (0x1.22f0664f3cc6cp-7 + u * (-0x1.1434ae0587400p-9 + u * (0x1.fff032a0bdecep-12 + u * (-0x1.cfcdea1b0677dp-14 + u * (0x1.9b50d0f0355b2p-16 + u * (-0x1.65778ac34b2b4p-18 + u * (0x1.30c2ee42b8df4p-20 + u * (-0x1.fe3e1f7b46b6ep-23 + u * (0x1.a3c505156a2bcp-25 + u * (-0x1.53999aa302e8ap-27 + u * (0x1.0d9102ee31422p-29 + u * (-0x1.a6c35732bdcb5p-32 + u * (0x1.63150fe66bd40p-34 + u * (-0x1.0dd5c6d94ae14p-36))))))))))))))) + 0x1.e58b6d3c915b5p-57, h_ = 0x1.2a2af19c1492fp-3 + t_; *lo = (0x1.2a2af19c1492fp-3 - h_) + t_; return h_; }
+    if (x < 6.5) { double u = x - 0x1.6000000000000p+2; double t_ = u * (-0x1.238ca71b93fc3p-6 + u * (0x1.95252b932f0a4p-9 + u * (-0x1.15976ddda3d12p-11 + u * (0x1.774f4826bcc72p-14 + u * (-0x1.f4e46d1778ff3p-17 + u * (0x1.4a17e1bbae191p-19 + u * (-0x1.add7acc1d246dp-22 + u * (0x1.149cc7fd526d5p-24 + u * (-0x1.60000c46fd60ep-27 + u * (0x1.bb11f79282774p-30 + u * (-0x1.13de9d9edae20p-32 + u * (0x1.52c1b32c79bc8p-35 + u * (-0x1.9d5b38eac10d1p-38 + u * (0x1.11ef5f099e43bp-40 + u * (-0x1.47427ddc2f7bap-43))))))))))))))) + -0x1.8b6dfb4da28b3p-58, h_ = 0x1.9d8a8f2284f2cp-4 + t_; *lo = (0x1.9d8a8f2284f2cp-4 - h_) + t_; return h_; }
+    if (x < 10) { double u = x - 0x1.0800000000000p+3; double t_ = u * (-0x1.09d8af47983f4p-7 + u * (0x1.f8c382c54420fp-11 + u * (-0x1.dbf548a06359ep-14 + u * (0x1.bdd1fbfc3a203p-17 + u * (-0x1.9edfad35d57a3p-20 + u * (0x1.7f9c1ca8d7b11p-23 + u * (-0x1.607a4527cd080p-26 + u * (0x1.41e07d5e20d7ep-29 + u * (-0x1.2426b19cfb2a3p-32 + u * (0x1.079851a997e02p-35 + u * (-0x1.d911d430e969bp-39 + u * (0x1.a5e24297399b6p-42 + u * (-0x1.71c3c2a90b4aep-45 + u * (0x1.46260798efa31p-48 + u * (-0x1.51eedae109195p-51 + u * (0x1.26450aba66e01p-54)))))))))))))))) + 0x1.8e9014246ff9dp-60, h_ = 0x1.1618fbc75f8a0p-4 + t_; *lo = (0x1.1618fbc75f8a0p-4 - h_) + t_; return h_; }
+    *lo = 0; return 0;
+}
+double __libm_erfc_H(double s, double *lo) {      /* __libm_erfc(x) e^(x^2) x, s = 1/x <= 0.1 */
+    double u = s - 0x1.1745d1745d174p-4; double t_ = u * (-0x1.36ce41e0eb21fp-5 + u * (-0x1.151ebff50b7c7p-2 + u * (0x1.be6b1b62bd9fdp-4 + u * (0x1.6b284c565ea78p-2 + u * (-0x1.7db628513a096p-2 + u * (-0x1.499f58acc2c36p-1 + u * (0x1.7aec3a41fb745p+0 + u * (0x1.0b824edf6cda4p+0 + u * (-0x1.96d41d53e5a99p+2))))))))) + -0x1.87ac287ff8e2bp-56, h_ = 0x1.2032c15d00dd3p-1 + t_; *lo = (0x1.2032c15d00dd3p-1 - h_) + t_; return h_;
+}
+double __libm_erfc_pos(double x) {                /* __libm_erfc(x), x >= 0.75 */
+    if (x > 27.3) return 0.0;
+    double g, gl;
+    if (x < 10.0) g = __libm_erfc_G(x, &gl);
+    else { double hl, hh = __libm_erfc_H(1.0 / x, &hl); g = __libm_ddiv(hh, hl, x, 0, &gl); }
+    double xe, x2 = __libm_mul(x, x, &xe), h, l;         /* e^(-x^2) = 2^k (h + l) */
+    int k = __libm_exp_parts(-x2, -xe, &h, &l);
+    double e, p = __libm_mul(h, g, &e);
+    return __libm_scale(p + (e + h * gl + l * g), k);
+}
+double __libm_erf_small(double x, double *lo) {  /* __libm_erf(x), |x| < 0.75, as hi + lo */
+    double t = x * x, p = 0x1.06eba8214db69p-3 + t * (-0x1.812746b0379e7p-2 + t * (0x1.ce2f21a042be2p-4 + t * (-0x1.b82ce31288b51p-6 + t * (0x1.565bcd0e6a53fp-8 + t * (-0x1.c02db40040b86p-11 + t * (0x1.f9a326f9b89b7p-14 + t * (-0x1.f4d25c3e0c2ebp-17 + t * (0x1.b9e6c9dc651a3p-20 + t * (-0x1.5f742ec43e71ap-23 + t * (0x1.fcc5720624c1cp-27 + t * (-0x1.51d7181c5d36dp-30 + t * (0x1.9e6ad5e55a730p-34 + t * (-0x1.d8453cb0c46eap-38 + t * (0x1.f683ae4a97007p-42 + t * (-0x1.f56f071a885cfp-46 + t * (0x1.d70b3537f4765p-50 + t * (-0x1.a2007af3447f6p-54 + t * (0x1.5f7919bc67b8cp-58))))))))))))))))));
+    double c = x * p, h = x + c;
+    *lo = (x - h) + c;
+    return h;
+}
+double __libm_erf(double x) {
+    if (x != x || x == 0) return x + x;
+    double ax = __libm_abs(x), r;
+    if (ax < 0.75) { double l, h = __libm_erf_small(x, &l); return h + l; }
+    if (ax >= 6.0) r = 1.0;
+    else { double e, s = __libm_sum(1.0, -__libm_erfc_pos(ax), &e); r = s + e; }
+    return x < 0 ? -r : r;
+}
+double __libm_erfc(double x) {
+    if (x != x) return x + x;
+    if (x < 0.75 && x > -0.75) { double l, h = __libm_erf_small(x, &l), e, s = __libm_sum(1.0, -h, &e); return s + (e - l); }
+    if (x > 0) return __libm_erfc_pos(x);
+    if (x < -6.0) return 2.0;
+    double e, s = __libm_sum(2.0, -__libm_erfc_pos(-x), &e);
+    return s + e;
+}
+
+/* ---- tgamma, lgamma ---- */
+int __libm_is_int(double x) {
+    double ax = __libm_abs(x);
+    return ax >= 0x1p52 || (ax + 0x1p52) - 0x1p52 == ax;
+}
+double __libm_gamma1(double t, double *lo) {     /* Gamma(1 + t), 0 <= t <= 1, as hi + lo */
+    double u = t - 0x1.0000000000000p-1;
+    double t_ = u * (0x1.08ea88ee5619cp-5 + u * (0x1.a8c4dba620d58p-2 + u * (-0x1.b77ac1ca2dcabp-4 + u * (0x1.283bd374eadabp-3 + u * (-0x1.3d88cfe56716ep-4 + u * (0x1.e022b743d0702p-5 + u * (-0x1.374fd5a85a843p-5 + u * (0x1.a752c67eb605dp-6 + u * (-0x1.1a2c30f8def74p-6 + u * (0x1.7991e760184a3p-7 + u * (-0x1.f7fa735e7333ep-8 + u * (0x1.504d6f0e1fffep-8 + u * (-0x1.c0c9137946e79p-9 + u * (0x1.2b48ecb68cfadp-9 + u * (-0x1.8cf2aff0a8622p-10 + u * (0x1.08a9773a0b118p-10 + u * (-0x1.74558a9281aefp-11 + u * (0x1.f076f989ef310p-12 + u * (-0x1.bbd59618e79efp-13 + u * (0x1.27e540fa0105ep-13 + u * (-0x1.1123e91f561a5p-12 + u * (0x1.6c3032e6c6f69p-13)))))))))))))))))))))) + -0x1.618f13eb7ca89p-55, h_ = 0x1.c5bf891b4ef6bp-1 + t_; *lo = (0x1.c5bf891b4ef6bp-1 - h_) + t_; return h_;
+}
+double __libm_lgamma1_F(double t, double *lo) {  /* __libm_lgamma(1 + t) / (t (t - 1)), 0 <= t <= 1 */
+    double u = t - 0x1.0000000000000p-1;
+    double t_ = u * (-0x1.2aed059bd6085p-3 + u * (0x1.01af62a2929e1p-4 + u * (-0x1.007aa83cef9abp-5 + u * (0x1.133423527ae27p-6 + u * (-0x1.34dbda128eee5p-7 + u * (0x1.64f0664fb6518p-8 + u * (-0x1.a5035375acabep-9 + u * (0x1.f814b951d538bp-10 + u * (-0x1.313e5323120b7p-10 + u * (0x1.750aa27fe4301p-11 + u * (-0x1.cb502b140a127p-12 + u * (0x1.1c7b46046a59cp-12 + u * (-0x1.61854b057e6e9p-13 + u * (0x1.ba26ce28a34b0p-14 + u * (-0x1.1cf3272629995p-14 + u * (0x1.672b94917149fp-15 + u * (-0x1.6880fac68f031p-16 + u * (0x1.c7d009a4fae3ap-17 + u * (-0x1.36d84fee907ffp-16 + u * (0x1.8ca55ab6b8718p-17)))))))))))))))))))) + 0x1.346863f58b075p-56, h_ = 0x1.eeb95b094c191p-2 + t_; *lo = (0x1.eeb95b094c191p-2 - h_) + t_; return h_;
+}
+double __libm_lgamma1(double t, double *lo) {    /* __libm_lgamma(1 + t), 0 <= t <= 1 (0 at both ends), as hi + lo */
+    double fl, f = __libm_lgamma1_F(t, &fl);
+    double e, p = __libm_mul(t, t - 1.0, &e), e2, q = __libm_mul(p, f, &e2), c = e2 + p * fl + e * f, r = q + c;
+    *lo = (q - r) + c;
+    return r;
+}
+double __libm_lgamma_big(double x, double *lo) {  /* log Gamma(x), x >= 12, as hi + lo (Stirling) */
+    double ll, lh = __libm_log_dd(x, &ll), a = x - 0.5, pe, ph = __libm_mul(a, lh, &pe);
+    double w = 1.0 / (x * x), s = (0x1.5555555555555p-4 + w * (-0x1.6c16c16c16c17p-9 + w * (0x1.a01a01a01a01ap-11 + w * (-0x1.3813813813814p-11 + w * (0x1.b951e2b18ff23p-11 + w * (-0x1.f6ab0d9993c7dp-10 + w * (0x1.a41a41a41a41ap-8 + w * (-0x1.e4286cb0f5398p-6 + w * (0x1.6fe96381e0680p-3 + w * (-0x1.6476701181f3ap+0)))))))))) / x;
+    double e1, h = __libm_sum(ph, -x, &e1), e2;
+    h = __libm_sum(h, 0x1.d67f1c864beb5p-1, &e2);
+    double c = e1 + e2 + pe + a * ll + -0x1.65b5a1b7ff5dfp-55 + s, r = h + c;
+    *lo = (h - r) + c;
+    return r;
+}
+double __libm_sinpi(double x) {                   /* __libm_sin(pi x), exactly 0 at integers */
+    double r = x - 2.0 * ((x * 0.5 + 0x1.8p52) - 0x1.8p52);   /* x mod 2, in [-1, 1] */
+    double nd = (r * 2.0 + 0x1.8p52) - 0x1.8p52, y = r - 0.5 * nd;   /* |y| <= 1/4 */
+    int n = (int)nd & 3;
+    double e, yh = __libm_mul(y, __LIBM_PIHI, &e), yl = e + y * __LIBM_PILO, h = yh + yl;
+    yl = (yh - h) + yl; yh = h;
+    switch (n) {
+    case 0: return __libm_sin_k(yh, yl, 0);
+    case 1: return __libm_cos_k(yh, yl, 0);
+    case 2: return -__libm_sin_k(yh, yl, 0);
+    default: return -__libm_cos_k(yh, yl, 0);
+    }
+}
+double __libm_gamma_pos(double x, double *lo) {  /* Gamma(x), 0 < x < 12, as hi + lo */
+    double gl, g;
+    if (x < 1.0) { g = __libm_gamma1(x, &gl); return __libm_ddiv(g, gl, x, 0, lo); }
+    if (x < 2.0) return __libm_gamma1(x - 1.0, lo);
+    double ph = 1.0, pl = 0.0, y = x;                    /* (x-1)(x-2)...(x-n) Gamma(x-n), each x-k exact */
+    while (y >= 2.0) { y -= 1.0; double e, p = __libm_mul(ph, y, &e); pl = pl * y + e; ph = p; }
+    g = __libm_gamma1(y - 1.0, &gl);
+    double e, p = __libm_mul(ph, g, &e), c = e + ph * gl + pl * g, r = p + c;
+    *lo = (p - r) + c;
+    return r;
+}
+double __libm_tgamma(double x) {
+    if (x != x) return x + x;
+    double inf = __libm_inf();
+    if (x == inf) return x;
+    if (x == 0) return 1.0 / x;
+    if (x == -inf) return __libm_nan();
+    if (x > 171.62434) return inf;
+    if (__libm_abs(x) < 0x1p-56) return 1.0 / x;         /* 1/x - 0.577..., to the last bit */
+    if (x > 0) {
+        if (x < 12.0) { double l, h = __libm_gamma_pos(x, &l); return h + l; }
+        double lo, hi = __libm_lgamma_big(x, &lo);
+        return __libm_exp2x(hi, lo);
+    }
+    if (__libm_is_int(x)) return __libm_nan();           /* a negative integer */
+    if (x < -184.0) return __libm_sinpi(x) > 0 ? 0.0 : -0.0;
+    /* pi / (__libm_sin(pi x) Gamma(1 - x)), Gamma(1 - x) = a Gamma(a) with a = -x exactly */
+    double a = -x, s = __libm_sinpi(x), gh, gl;
+    if (a < 11.0) {
+        if (a < 1.0) gh = __libm_gamma1(a, &gl);
+        else { double h, l = 0; h = __libm_gamma_pos(a, &l); double e, p = __libm_mul(a, h, &e); gl = e + a * l; gh = p; }
+        double se, d = __libm_mul(s, gh, &se), dl = se + s * gl, ql, q = __libm_ddiv(__LIBM_PIHI, __LIBM_PILO, d, dl, &ql);
+        return q + ql;
+    }
+    double lo, hi = __libm_lgamma_big(a, &lo), ll, lh = __libm_log_dd(a, &ll), l2l, l2 = __libm_log_dd(__LIBM_PIHI / __libm_abs(s), &l2l);
+    double e1, d = __libm_sum(l2, -hi, &e1), e2;
+    d = __libm_sum(d, -lh, &e2);
+    double r = __libm_exp2x(d, e1 + e2 + l2l - lo - ll);
+    return s < 0 ? -r : r;
+}
+double __libm_lgamma_pos(double x, double *lo) {  /* __libm_lgamma(x), x > 0, as hi + lo */
+    if (x >= 12.0) return __libm_lgamma_big(x, lo);
+    if (x < 1.0) {
+        double l, h = __libm_log_dd(x, &l), gl, g = __libm_lgamma1(x, &gl), e, s = __libm_sum(g, -h, &e), c = e + gl - l, r = s + c;
+        *lo = (s - r) + c;
+        return r;
+    }
+    if (x < 2.0) return __libm_lgamma1(x - 1.0, lo);
+    double ph = 1.0, pl = 0.0, y = x;
+    while (y >= 2.0) { y -= 1.0; double e, p = __libm_mul(ph, y, &e); pl = pl * y + e; ph = p; }
+    double l, h = __libm_log_dd(ph, &l), gl, g = __libm_lgamma1(y - 1.0, &gl), e, s = __libm_sum(h, g, &e);
+    double c = e + l + pl / ph + gl, r = s + c;
+    *lo = (s - r) + c;
+    return r;
+}
+double __libm_lgamma(double x) {
+    if (x != x) return x + x;
+    double inf = __libm_inf(), ax = __libm_abs(x);
+    if (ax == inf) return inf;
+    if (x <= 0 && __libm_is_int(x)) return inf;          /* 0 and the negative integers: poles */
+    if (ax < 0x1p-60) return -__libm_log(ax);
+    if (x >= 0x1p52) return x * (__libm_log(x) - 1.0);
+    if (x > 0) { double l, h = __libm_lgamma_pos(x, &l); return h + l; }
+    /* x < 0: __libm_log(pi / |__libm_sin(pi x)|) - __libm_log(a) - __libm_lgamma(a), a = -x */
+    if (x <= -0x1p52) return inf;
+    double a = -x, s = __libm_abs(__libm_sinpi(x)), l1, h1 = __libm_log_dd(__LIBM_PIHI / s, &l1);
+    double l2, h2 = __libm_log_dd(a, &l2), l3, h3 = __libm_lgamma_pos(a, &l3);
+    double e1, d = __libm_sum(h1, -h2, &e1), e2;
+    d = __libm_sum(d, -h3, &e2);
+    return d + (e1 + e2 + l1 - l2 - l3);
+}
+
+/* ---- float: the double function, rounded once more (still the same everywhere) ---- */
+float __libm_sinf(float x) { return (float)__libm_sin(x); }
+float __libm_cosf(float x) { return (float)__libm_cos(x); }
+float __libm_tanf(float x) { return (float)__libm_tan(x); }
+float __libm_asinf(float x) { return (float)__libm_asin(x); }
+float __libm_acosf(float x) { return (float)__libm_acos(x); }
+float __libm_atanf(float x) { return (float)__libm_atan(x); }
+float __libm_expf(float x) { return (float)__libm_exp(x); }
+float __libm_exp2f(float x) { return (float)__libm_exp2(x); }
+float __libm_expm1f(float x) { return (float)__libm_expm1(x); }
+float __libm_logf(float x) { return (float)__libm_log(x); }
+float __libm_log2f(float x) { return (float)__libm_log2(x); }
+float __libm_log10f(float x) { return (float)__libm_log10(x); }
+float __libm_log1pf(float x) { return (float)__libm_log1p(x); }
+float __libm_sinhf(float x) { return (float)__libm_sinh(x); }
+float __libm_coshf(float x) { return (float)__libm_cosh(x); }
+float __libm_tanhf(float x) { return (float)__libm_tanh(x); }
+float __libm_asinhf(float x) { return (float)__libm_asinh(x); }
+float __libm_acoshf(float x) { return (float)__libm_acosh(x); }
+float __libm_atanhf(float x) { return (float)__libm_atanh(x); }
+float __libm_cbrtf(float x) { return (float)__libm_cbrt(x); }
+float __libm_erff(float x) { return (float)__libm_erf(x); }
+float __libm_erfcf(float x) { return (float)__libm_erfc(x); }
+float __libm_tgammaf(float x) { return (float)__libm_tgamma(x); }
+float __libm_lgammaf(float x) { return (float)__libm_lgamma(x); }
+float __libm_powf(float x, float y) { return (float)__libm_pow(x, y); }
+float __libm_atan2f(float x, float y) { return (float)__libm_atan2(x, y); }
+float __libm_hypotf(float x, float y) { return (float)__libm_hypot(x, y); }
+
+/* the standard names: c2 -det (C2_set_deterministic) gives them to the program; [[weak]], so its own
+   sin replaces this one (and sin.weak(), in a .c2 file, is this one).  [[math(precise)]] reaches __libm_sin
+   from any function, with or without -det. */
+#ifdef __C2_DETERMINISTIC__
+[[weak]] double exp(double x) { return __libm_exp(x); }
+[[weak]] double exp2(double x) { return __libm_exp2(x); }
+[[weak]] double expm1(double x) { return __libm_expm1(x); }
+[[weak]] double log(double x) { return __libm_log(x); }
+[[weak]] double log2(double x) { return __libm_log2(x); }
+[[weak]] double log10(double x) { return __libm_log10(x); }
+[[weak]] double log1p(double x) { return __libm_log1p(x); }
+[[weak]] double sin(double x) { return __libm_sin(x); }
+[[weak]] double cos(double x) { return __libm_cos(x); }
+[[weak]] double tan(double x) { return __libm_tan(x); }
+[[weak]] double atan(double x) { return __libm_atan(x); }
+[[weak]] double asin(double x) { return __libm_asin(x); }
+[[weak]] double acos(double x) { return __libm_acos(x); }
+[[weak]] double sinh(double x) { return __libm_sinh(x); }
+[[weak]] double cosh(double x) { return __libm_cosh(x); }
+[[weak]] double tanh(double x) { return __libm_tanh(x); }
+[[weak]] double asinh(double x) { return __libm_asinh(x); }
+[[weak]] double acosh(double x) { return __libm_acosh(x); }
+[[weak]] double atanh(double x) { return __libm_atanh(x); }
+[[weak]] double cbrt(double x) { return __libm_cbrt(x); }
+[[weak]] double erf(double x) { return __libm_erf(x); }
+[[weak]] double erfc(double x) { return __libm_erfc(x); }
+[[weak]] double tgamma(double x) { return __libm_tgamma(x); }
+[[weak]] double lgamma(double x) { return __libm_lgamma(x); }
+[[weak]] double pow(double x, double y) { return __libm_pow(x, y); }
+[[weak]] double atan2(double y, double x) { return __libm_atan2(y, x); }
+[[weak]] double hypot(double x, double y) { return __libm_hypot(x, y); }
+[[weak]] float expf(float x) { return __libm_expf(x); }
+[[weak]] float exp2f(float x) { return __libm_exp2f(x); }
+[[weak]] float expm1f(float x) { return __libm_expm1f(x); }
+[[weak]] float logf(float x) { return __libm_logf(x); }
+[[weak]] float log2f(float x) { return __libm_log2f(x); }
+[[weak]] float log10f(float x) { return __libm_log10f(x); }
+[[weak]] float log1pf(float x) { return __libm_log1pf(x); }
+[[weak]] float sinf(float x) { return __libm_sinf(x); }
+[[weak]] float cosf(float x) { return __libm_cosf(x); }
+[[weak]] float tanf(float x) { return __libm_tanf(x); }
+[[weak]] float atanf(float x) { return __libm_atanf(x); }
+[[weak]] float asinf(float x) { return __libm_asinf(x); }
+[[weak]] float acosf(float x) { return __libm_acosf(x); }
+[[weak]] float sinhf(float x) { return __libm_sinhf(x); }
+[[weak]] float coshf(float x) { return __libm_coshf(x); }
+[[weak]] float tanhf(float x) { return __libm_tanhf(x); }
+[[weak]] float asinhf(float x) { return __libm_asinhf(x); }
+[[weak]] float acoshf(float x) { return __libm_acoshf(x); }
+[[weak]] float atanhf(float x) { return __libm_atanhf(x); }
+[[weak]] float cbrtf(float x) { return __libm_cbrtf(x); }
+[[weak]] float erff(float x) { return __libm_erff(x); }
+[[weak]] float erfcf(float x) { return __libm_erfcf(x); }
+[[weak]] float tgammaf(float x) { return __libm_tgammaf(x); }
+[[weak]] float lgammaf(float x) { return __libm_lgammaf(x); }
+[[weak]] float powf(float x, float y) { return __libm_powf(x, y); }
+[[weak]] float atan2f(float y, float x) { return __libm_atan2f(y, x); }
+[[weak]] float hypotf(float x, float y) { return __libm_hypotf(x, y); }
+#endif
+#endif

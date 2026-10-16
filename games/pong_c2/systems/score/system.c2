@@ -1,0 +1,9 @@
+// score: the HUD shows the score
+#import "replay"
+
+void tick(rp_world *w, double dt) {
+    rp_node *s = rp_node_at(w, "/data/score");
+    long long l = rp_int(s, "left"), r = rp_int(s, "right");
+    rp_set_str(rp_node_at(w, "/objects/hud/left"), "text[0]", f"{l}".data());
+    rp_set_str(rp_node_at(w, "/objects/hud/right"), "text[0]", f"{r}".data());
+}

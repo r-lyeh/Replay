@@ -1,0 +1,186 @@
+// runtime/hash.c2: hashing.  x.hash() works on every value: numbers, enums, pointers, text, structs
+// (field by field), arrays, array(T), maps and sets; a type with its own T_hash(T *) uses that one (string
+// has string_hash).  Equal values hash equal: 0.0 and -0.0 alike, a char * by its text, [[skip]] fields
+// left out, a map or set whatever its order.
+//
+//   u64 h = hero.hash();                     // Hero's fields, its name by its text
+//   u64 id = hash64(counter);                // a well-spread id from a counter...
+//   u64 back = unhash64(id);                 // ...and back: the mixers are reversible
+//   u64 m = memhash(buf, n);                 // bytes (FNV-1a)
+//
+// The mixers are kit.hash.h's: hash32 (Thomas Mueller's, a bijection on 32 bits), hash64 (hash32 on
+// each half), and their inverses.
+// A module: #import "runtime/hash" (part of #import "runtime").
+#import "reflect"
+
+[[export, pure]] u64 hash32(u32 x) {
+    x = ((x >> 16) ^ x) * 0x45d9f3bu;
+    x = ((x >> 16) ^ x) * 0x45d9f3bu;
+    return (x >> 16) ^ x;
+}
+[[export, pure]] u64 unhash32(u32 x) {
+    x = ((x >> 16) ^ x) * 0x119de1f3u;
+    x = ((x >> 16) ^ x) * 0x119de1f3u;
+    return (x >> 16) ^ x;
+}
+[[export, pure]] u64 hash64(u64 x) { return hash32((u32)(x >> 32)) << 32 | hash32((u32)x); }
+[[export, pure]] u64 unhash64(u64 x) { return unhash32((u32)(x >> 32)) << 32 | unhash32((u32)x); }
+
+// n bytes, FNV-1a (with kit's extra fold)
+[[export, pure]] u64 memhash(const void *p, size_t n) {
+    const unsigned char *b = p;
+    u64 x = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < n; i++) { x ^= b[i]; x *= 0x100000001b3ull; x ^= x >> 32; }
+    return x;
+}
+// a zero-terminated text (NULL: 0); with len, its first len bytes at most (a prefix; the text if shorter,
+// so it never reads past the end): strhash("abc", 2) == strhash("ab")
+[[export, pure]] u64 strhash(const char *s, size_t len = 0) {
+    if (!s) return 0;
+    size_t n = 0;
+    if (!len) n = strlen(s);
+    else while (n < len && s[n]) n++;
+    return memhash(s, n);
+}
+
+u64 combine(u64 h, u64 v) { return h ^ (v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2)); }
+long long int_of(const c2type *t, const void *p) {
+    switch (t.size) {
+    case 1: return t.kind == C2_UINT || t.kind == C2_BOOL ? *(const unsigned char *)p : *(const signed char *)p;
+    case 2: return t.kind == C2_UINT ? *(const unsigned short *)p : *(const short *)p;
+    case 4: return t.kind == C2_UINT ? *(const unsigned *)p : *(const int *)p;
+    default: return *(const long long *)p;
+    }
+}
+size_t up(size_t n, int a) { return a > 1 ? (n + a - 1) / a * a : n; }
+
+// p's value, of type t
+[[export]] u64 value_hash(const c2type *t, const void *p) {
+    if (!t) return 0;
+    if (t.keyops && t.keyops[1]) return ((u64 (*)(const void *))t.keyops[1])(p);   // its own T_hash
+    switch (t.kind) {
+    case C2_BOOL: case C2_CHAR: case C2_INT: case C2_UINT: return hash64((u64)int_of(t, p));
+    case C2_ENUM: return hash64((u64)int_of(t.of, p));
+    case C2_FLOAT: {
+        double d = t.size == 4 ? (double)*(const float *)p : *(const double *)p;
+        if (d == 0) d = 0;                                          // -0.0 == 0.0
+        if (d != d) return 0x7ff8000000000000ull;                   // one NaN
+        u64 bits;
+        memcpy(&bits, &d, sizeof bits);
+        return hash64(bits);
+    }
+    case C2_PTR: {
+        const void *q = *(const void *const *)p;
+        if (q && t.of && t.of.kind == C2_CHAR) return strhash(q);   // char *: its text
+        return hash64((u64)(uintptr_t)q);
+    }
+    case C2_FUNC: return hash64((u64)(uintptr_t)p);
+    case C2_STRING: { string *s = (string *)p; return memhash(s.data(), s.len()); }
+    case C2_ARRAY: case C2_DYNARRAY: {
+        const char *base = t.kind == C2_ARRAY ? p : *(const char *const *)p;
+        size_t n = t.kind == C2_ARRAY ? (size_t)t.count : array_count(base);
+        if (t.of && t.of.kind == C2_CHAR && t.kind == C2_ARRAY) { size_t k = 0; while (k < n && base[k]) k++; return memhash(base, k); }   // char [N]: text
+        u64 h = hash64(n);
+        for (size_t i = 0; i < n; i++) h = combine(h, value_hash(t.of, base + i * (t.of ? t.of.size : 0)));
+        return h;
+    }
+    case C2_MAP: case C2_SET: {                                     // a sum: the same whatever the order
+        const char *e = *(const char *const *)p;
+        size_t n = map_count(e);
+        int ka = t.of ? t.of.align : 1, va = t.val ? t.val.align : 1;
+        size_t voff = t.val ? up(t.of.size, va) : 0;
+        size_t esize = up(t.val ? voff + t.val.size : t.of.size, ka > va ? ka : va);
+        u64 h = hash64(n);
+        for (size_t i = 0; i < n; i++) {
+            u64 k = value_hash(t.of, e + i * esize);
+            h += t.val ? combine(k, value_hash(t.val, e + i * esize + voff)) : k;
+        }
+        return h;
+    }
+    case C2_STRUCT: {
+        u64 h = 0x84222325cbf29ce4ull;
+        for (int i = 0; i < t.count; i++) {
+            const c2field *f = &t.fields[i];
+            if ((f.flags & C2_SKIP) || !f.type) continue;
+            if (f.bits) {
+                u64 u = (u64)int_of(f.type, (const char *)p + f.offset);
+                h = combine(h, hash64((u >> f.bitpos) & ((1ull << f.bits) - 1)));
+            } else h = combine(h, value_hash(f.type, (const char *)p + f.offset));
+        }
+        return h;
+    }
+    case C2_UNION: return memhash(p, (size_t)t.size);               // its bytes: which member is meant is unknown
+    }
+    return 0;
+}
+
+// whether a and b, of type t, are equal values: the same rules as value_hash (equal values hash equal),
+// field by field; a type with its own [[operator==]] (string's) uses that one.  Maps and sets: the same
+// entries in any order.  What a struct key with owned members (a string inside) compares by, in a map.
+[[export]] bool value_equal(const c2type *t, const void *a, const void *b) {
+    if (!t) return true;
+    if (t.keyops && t.keyops[0]) return ((bool (*)(const void *, const void *))t.keyops[0])(a, b);   // its own ==
+    switch (t.kind) {
+    case C2_BOOL: case C2_CHAR: case C2_INT: case C2_UINT: return int_of(t, a) == int_of(t, b);
+    case C2_ENUM: return int_of(t.of, a) == int_of(t.of, b);
+    case C2_FLOAT: {
+        double x = t.size == 4 ? (double)*(const float *)a : *(const double *)a;
+        double y = t.size == 4 ? (double)*(const float *)b : *(const double *)b;
+        return x == y || (x != x && y != y);                         // one NaN, as the hash has
+    }
+    case C2_PTR: {
+        const void *p = *(const void *const *)a, *q = *(const void *const *)b;
+        if (p && q && t.of && t.of.kind == C2_CHAR) return !strcmp(p, q);   // char *: its text
+        return p == q;
+    }
+    case C2_FUNC: return a == b;
+    case C2_STRING: { string *x = (string *)a, *y = (string *)b; return x.len() == y.len() && !memcmp(x.data(), y.data(), x.len()); }
+    case C2_ARRAY: case C2_DYNARRAY: {
+        const char *pa = t.kind == C2_ARRAY ? a : *(const char *const *)a, *pb = t.kind == C2_ARRAY ? b : *(const char *const *)b;
+        size_t na = t.kind == C2_ARRAY ? (size_t)t.count : array_count(pa), nb = t.kind == C2_ARRAY ? (size_t)t.count : array_count(pb);
+        if (t.of && t.of.kind == C2_CHAR && t.kind == C2_ARRAY) return !strncmp(pa, pb, na);   // char [N]: text
+        if (na != nb) return false;
+        size_t es = t.of ? (size_t)t.of.size : 0;
+        for (size_t i = 0; i < na; i++) if (!value_equal(t.of, pa + i * es, pb + i * es)) return false;
+        return true;
+    }
+    case C2_MAP: case C2_SET: {                                     // the same entries, in any order
+        const char *ea = *(const char *const *)a, *eb = *(const char *const *)b;
+        size_t n = map_count(ea);
+        if (n != map_count(eb)) return false;
+        int ka = t.of ? t.of.align : 1, va = t.val ? t.val.align : 1;
+        size_t voff = t.val ? up(t.of.size, va) : 0;
+        size_t esize = up(t.val ? voff + t.val.size : t.of.size, ka > va ? ka : va);
+        for (size_t i = 0; i < n; i++) {
+            const char *x = ea + i * esize;
+            size_t j = 0;
+            while (j < n && !value_equal(t.of, x, eb + j * esize)) j++;
+            if (j == n || (t.val && !value_equal(t.val, x + voff, eb + j * esize + voff))) return false;
+        }
+        return true;
+    }
+    case C2_STRUCT:
+        for (int i = 0; i < t.count; i++) {
+            const c2field *f = &t.fields[i];
+            if ((f.flags & C2_SKIP) || !f.type) continue;
+            if (f.bits) {
+                u64 x = (u64)int_of(f.type, (const char *)a + f.offset), y = (u64)int_of(f.type, (const char *)b + f.offset);
+                u64 m = ((1ull << f.bits) - 1) << f.bitpos;
+                if ((x & m) != (y & m)) return false;
+            } else if (!value_equal(f.type, (const char *)a + f.offset, (const char *)b + f.offset)) return false;
+        }
+        return true;
+    case C2_UNION: return !memcmp(a, b, (size_t)t.size);             // its bytes: which member is meant is unknown
+    }
+    return false;
+}
+
+// x.hash(), for every x without a T_hash of its own
+[[export]] u64 any_hash(any v) {
+    if (!v.type) return 0;
+    if (v.bits) {
+        u64 u = (u64)int_of(v.type, v.p);
+        return hash64((u >> v.bitpos) & ((1ull << v.bits) - 1));
+    }
+    return value_hash(v.type, v.p);
+}

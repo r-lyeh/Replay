@@ -1,0 +1,16 @@
+// input: which keys each player holds (data: it saves, rewinds and replicates). A gamepad's dpad / left stick
+// stand for w (up) and s (down).
+#import "replay"
+
+void on_key(rp_world *w, const char *key, bool down, int player) {
+    rp_node *me = rp_node_at(w, f"/data/input/p{player}".data());
+    if (!me) return;                                       // (players 3, 4: watching)
+    const char *pad = !strcmp(key, "pad dpup") || !strcmp(key, "pad up") ? "w"
+                    : !strcmp(key, "pad dpdown") || !strcmp(key, "pad down") ? "s" : NULL;
+    for (int i = 0; i < 2; i++) {
+        const char *k = i == 0 ? key : pad;
+        if (!k) continue;
+        if (down) rp_set_bool(me, f"held.{k}".data(), true);
+        else rp_unset(me, f"held.{k}".data());
+    }
+}

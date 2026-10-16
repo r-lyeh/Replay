@@ -1,0 +1,30 @@
+// runtime/try.c2: try/throw, errors that leave many calls at once.  try(fn, arg) runs fn(arg) and returns 0,
+// unless something below it calls throw(code): then every call in between returns at once and try
+// returns the code.  On the way out their defers run and their temporaries are destroyed, as `return`
+// would do.  A throw inside a coroutine ends it, and goes on from the co_resume() that ran it.
+//
+//   void load(void *path) { FILE *f = fopen(path, "rb"); if (!f) throw(404); defer fclose(f); ... }
+//   int err = try(load, "level1.map");
+//   if (err) printf("level failed: %d\n", err);
+//
+// How: the compiler sees the throw() calls, and then follows every call with a check of a flag that
+// throw sets (a load and a branch).  Programs without a throw() pay nothing.  C code in between (a
+// callback from qsort, say) isn't checked: it carries on until it returns to C² code.
+// throw(0), and a throw outside of a try, abort.  A module: #import "runtime/try" (part of #import "runtime").
+
+int __c2_try(void (*fn)(void *), void *arg);  // the host's glue (c2.c)
+void __c2_throw(int code);
+
+// runs fn(arg): 0 when it returns, or the code that a throw() below it gave.  fn can also take no
+// argument, try(fn), or two, try(fn, a, b)
+[[export]] int try(void (*fn)(void *arg), void *arg = NULL) { return __c2_try(fn, arg); }
+void try_none_(void *p) { void (*fn)(void) = (void (*)(void))p; fn(); }
+[[export]] int try(void (*fn)(void)) { return __c2_try(try_none_, (void *)fn); }
+typedef struct { void (*fn)(void *, void *); void *a, *b; } try_two_t;
+void try_two_(void *p) { try_two_t *t = p; t.fn(t.a, t.b); }
+[[export]] int try(void (*fn)(void *a, void *b), void *a, void *b) {
+    try_two_t t = {fn, a, b};
+    return __c2_try(try_two_, &t);
+}
+// back to the innermost try, which returns code (not 0)
+[[export]] void throw(int code) { __c2_throw(code); }

@@ -1,0 +1,35 @@
+// paddles: move with their player's up / down keys, or follow the ball while that player isn't in the game (the
+// computer plays it). Kept inside the arena. Runs before the ball, so the ball collides with where they are now.
+#import "replay"
+
+struct transform { double x, y; };
+struct vel { double x, y; };
+struct rect { double w, h; };
+struct paddle { long long player; const char *up, *down; };
+struct arena { double h, w; };
+struct rules { arena arena; double paddle_speed, ai_speed; };
+
+const char *requires(void) { return "transform paddle rect"; }
+
+void run(rp_world *w, rp_node *n, double dt) {
+    rules *R = rp_node_view(rp_node_at(w, "/data/rules"), rules);
+    transform *x = rp_get(n, transform);
+    paddle *p = rp_get(n, paddle);
+    int player = p->player ? (int)p->player : 1;
+    rp_node *input = rp_node_at(w, f"/data/input/p{player}".data());
+    double dy = 0;
+    if (!rp_player(w, player)) {
+        rp_node *ball = rp_node_at(w, "/objects/ball");
+        bool coming = (rp_get(ball, vel)->x > 0) == (x->x > 0);   // the ball is heading this way
+        double target = coming ? rp_get(ball, transform)->y : 0;
+        double d = target - x->y;
+        double step = R->ai_speed * dt;
+        dy = fmax(-step, fmin(step, d));
+    } else if (input) {
+        const char *up = p->up, *dn = p->down;
+        if (up && rp_bool(input, f"held.{up}".data())) dy = dy - R->paddle_speed * dt;
+        if (dn && rp_bool(input, f"held.{dn}".data())) dy = dy + R->paddle_speed * dt;
+    }
+    double lim = R->arena.h / 2 - rp_get(n, rect)->h / 2;
+    x->y = fmax(-lim, fmin(lim, x->y + dy));
+}

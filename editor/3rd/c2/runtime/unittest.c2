@@ -1,0 +1,187 @@
+// runtime/unittest.c2: small unit tests.  #import "runtime/unittest", then, in any main() (a program can
+// have several: each can be a group of tests):
+//
+//   suite("strings");            a heading; where its block ends, the line gets its count (4/5) and its
+//                                failures are listed under it
+//   test(s.len() == 3);          a check: '.' when true, 'F' when false (and test() gives which)
+//   test(n < 10, "n is %d", n);  with a message: printf's, its arguments evaluated only when it fails
+//   test_eq(v.count(), 3);       got, expected: when they differ, both are shown.  Any two values: numbers
+//                                compare as numbers (3 == 3.0, but 0.1 + 0.2 isn't 0.3), values of one type
+//                                field by field (structs, arrays, maps...), others by their text ("ab" and a
+//                                string "ab" are equal)
+//   assert(cond) in the code under test counts as a failed test, and the code carries on
+//
+// A failure shows where it is, and with -g the calls that led there.  At the end: "12/13 passed", and
+// when any failed, the exit code is the line of the first failure (for make and CI; past 255 on Linux
+// and macOS, 255: exit codes are a byte there).  test_passed and test_failed have the counts so far.
+//
+//   strings ...F. 4/5
+//     tests.c2:7: s.find("x") == 2: is -1, expected 2
+//       check_names() at tests.c2:7
+//       main() at tests.c2:12
+//
+//   12/13 passed
+
+[[export]] int test_passed, test_failed;
+
+int suite_passed, suite_failed, in_suite;
+int first_line;                              // the first failure's line: the exit code
+string details;                       // the failures of the suite (or the tests outside one) so far
+
+void flush_details(void) {
+    if (details.len()) { printf("%s", details.data()); details.clear(); }
+}
+
+[[export]] bool test_ok_(void) {
+    test_passed++;
+    suite_passed++;
+    putchar('.');
+    fflush(stdout);
+    return true;
+}
+
+// a failure: what and where, and (with -g) the calls that led there, from the one that tested; skip:
+// the frames of this module's own before it
+bool failed_(const char *location, const char *what, int skip) {
+    test_failed++;
+    suite_failed++;
+    putchar('F');
+    fflush(stdout);
+    details.append("  %s: %s\n", location ? location : "?", what);
+    const char *colon = location ? strrchr(location, ':') : NULL;
+    if (!first_line) first_line = colon ? atoi(colon + 1) : 1;
+    if (!first_line) first_line = 1;
+    string calls = stacktrace(8, skip + 1), shown = {};
+    int frames = 0;
+    for (const char *line = calls.data(); *line; ) {
+        const char *end = strchr(line, '\n');
+        int len = end ? (int)(end - line) : (int)strlen(line);
+        frames++;
+        if (!strncmp(line, "main", 4) && (line[4] == '(' || !strncmp(line + 4, "__", 2))) {
+            const char *at = strstr(line, ") at ");   // main__2() (one of several): main(), and the
+            if (!at || at >= line + len) at = line + len - 1;   // last (what calls it is c2's own)
+            shown.append("    main()%.*s\n", (int)(line + len - at - 1), at + 1);
+            break;
+        }
+        shown.append("    %.*s\n", len, line);
+        line += len + (end != NULL);
+    }
+    if (frames > 1) details.append(shown.data());    // (main() alone: the line above says it)
+    return false;
+}
+
+[[export]] bool test_fail_(const char *cond, const char *location, const char *fmt = NULL, ...) {
+    char text[1024];
+    snprintf(text, sizeof text, "%s", cond);
+    if (fmt) {
+        int n = (int)strlen(text);
+        n += snprintf(text + n, sizeof text - n, " (");
+        va_list ap;
+        va_start(ap, fmt);
+        if (n < (int)sizeof text) n += vsnprintf(text + n, sizeof text - n, fmt, ap);
+        va_end(ap);
+        if (n < (int)sizeof text - 1) snprintf(text + n, sizeof text - n, ")");
+    }
+    return failed_(location, text, 1);
+}
+
+// a number's value: 1 and the value in *i (integers) or *d (floats); 0 for anything else
+int number(any v, long long *i, double *d, int *is_float) {
+    if (!v.type || v.bits) return 0;
+    const c2type *t = v.type;
+    if (t.kind == C2_ENUM) t = t.of;
+    if (t.kind == C2_FLOAT) {
+        *d = t.size == 4 ? (double)*(const float *)v.p : *(const double *)v.p;
+        *is_float = 1;
+        return 1;
+    }
+    if (t.kind != C2_INT && t.kind != C2_UINT && t.kind != C2_CHAR && t.kind != C2_BOOL) return 0;
+    bool u = t.kind == C2_UINT || t.kind == C2_BOOL;
+    switch (t.size) {
+    case 1: *i = u ? *(const unsigned char *)v.p : *(const signed char *)v.p; break;
+    case 2: *i = u ? *(const unsigned short *)v.p : *(const short *)v.p; break;
+    case 4: *i = u ? *(const unsigned *)v.p : *(const int *)v.p; break;
+    default: *i = *(const long long *)v.p; break;
+    }
+    *d = (double)*i;
+    *is_float = 0;
+    return 1;
+}
+
+void shown(any v, string *out) {   // as text; a float with the digits that tell it apart (0.3, but
+    long long i;                          // 0.30000000000000004 for 0.1 + 0.2)
+    double d;
+    int f;
+    if (number(v, &i, &d, &f) && f && v.type.kind != C2_ENUM) {
+        char b[64];
+        for (int digits = 15; digits <= 17; digits++) {
+            snprintf(b, sizeof b, "%.*g", digits, d);
+            if (strtod(b, NULL) == d) break;
+        }
+        out.append(b);
+        return;
+    }
+    string s = v.text();
+    out.append(s.data());
+}
+
+[[export]] bool test_eq_(any got, any want, const char *got_text, const char *location) {
+    long long gi, wi;
+    double gd, wd;
+    int gf, wf;
+    bool same;
+    if (number(got, &gi, &gd, &gf) && number(want, &wi, &wd, &wf)) same = gf || wf ? gd == wd : gi == wi;
+    else if (got.type && got.type == want.type && !got.bits && !want.bits) same = value_equal(got.type, got.p, want.p);
+    else { string a = got.text(), b = want.text(); same = a == b; }
+    if (same) return test_ok_();
+    string what = {};
+    what.append("%s: is ", got_text);
+    shown(got, &what);
+    what.append(", expected ");
+    shown(want, &what);
+    return failed_(location, what.data(), 1);
+}
+
+[[export]] void suite_begin_(const char *name) {
+    if (in_suite) suite_end_();               // (two in one block: the first ends here)
+    flush_details();
+    printf("%s ", name);
+    fflush(stdout);
+    suite_passed = suite_failed = 0;
+    in_suite = 1;
+}
+
+[[export]] void suite_end_(void) {
+    if (!in_suite) return;
+    in_suite = 0;
+    printf(" %d/%d\n", suite_passed, suite_passed + suite_failed);
+    flush_details();
+}
+
+// a failed assert() in the code under test: a failed test, and on
+[[export]] void __on_assert(const char *message, const char *location) {
+    failed_(location, message ? message : "assert", 2);   // (and assert's own)
+}
+
+void results(void) {
+    if (in_suite) suite_end_();
+    if (test_passed + test_failed == 0) return;
+    if (details.len()) { putchar('\n'); flush_details(); }
+    printf("\n%d/%d passed\n", test_passed, test_passed + test_failed);
+    fflush(stdout);
+    if (test_failed)                          // (the program's own result can't say it: main()s end first)
+#ifdef _WIN32
+        _Exit(first_line);
+#else
+        _Exit(first_line > 255 ? 255 : first_line);
+#endif
+}
+
+int main() {
+    atexit(results);
+}
+
+#define suite(name) suite_begin_(name); defer suite_end_()
+#define test(cond, ...) ((cond) ? test_ok_() : test_fail_(#cond, __FILE__LINE__ __VA_OPT__(,) __VA_ARGS__))
+#define test_eq(got, want) test_eq_((got), (want), #got, __FILE__LINE__)
+#export suite test test_eq
