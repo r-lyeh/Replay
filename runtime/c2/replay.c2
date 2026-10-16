@@ -1,0 +1,59 @@
+// replay.c2 - Replay's API for games in C² (docs/C_GAMES.md): `#import "replay"`. The functions are the host's
+// (editor/c2_lua.c, given to every program it compiles); this module says what they are.
+//
+// A world and its nodes are handles, valid until the call into the game returns: keep none (state lives in the
+// world's components, where it saves, rewinds and replicates). Fields are paths into a node's components:
+// "transform.y", "held.w", "text[0]" (an index: 0-based). A read of something missing gives 0, false or "".
+// A host call that fails (a bad path, a spawn that errors) gives that default; its error is raised in the game
+// once the call returns (the error overlay shows it).
+#import "runtime"                                  // (reflection: rp_get)
+[[export]] typedef struct rp_world { char opaque; } rp_world;   // (handles, never looked into: complete only so the
+[[export]] typedef struct rp_node { char opaque; } rp_node;     //  runtime's reflection can describe them)
+
+// the world
+[[export]] rp_node *rp_node_at(rp_world *w, const char *path);                 // NULL: none
+[[export]] rp_node *rp_spawn(rp_world *w, const char *path, const char *data);  // data: Lua data, "{ x = 1 }" (NULL: none)
+[[export]] void rp_remove(rp_world *w, const char *path);
+[[export]] void rp_system(rp_world *w, const char *name, const char *requires); // /systems/<name>: <name>_run, _tick, _on_key
+[[export]] int rp_query(rp_world *w, const char *components, rp_node **out, int max);   // "paddle transform": by path
+[[export]] int rp_select(rp_world *w, const char *pattern, rp_node **out, int max);     // "/data/input/*"
+[[export]] int rp_children(rp_world *w, rp_node *n, rp_node **out, int max);
+[[export]] bool rp_player(rp_world *w, int player);                            // in the game? (offline: player 1 only)
+[[export]] double rp_time(rp_world *w);                                        // the world's clock (never the machine's)
+[[export]] void rp_log(rp_world *w, const char *text);                         // the dev overlay's log
+
+// online (docs/NETWORK.md): offline, rp_online is false, rp_peer 0, rp_owns true, rp_net_now the world's clock
+[[export]] bool rp_online(rp_world *w);                                        // in a network session?
+[[export]] int rp_peer(rp_world *w);                                           // which player this world is
+[[export]] bool rp_owns(rp_world *w, const char *path);                        // does this world decide for that node?
+[[export]] double rp_net_now(rp_world *w);                                     // the session's clock (w.net:now())
+// lag compensation: node `path` as the player driving it saw things when our node `ours` was at our time t: a
+// node of its components then (rp_num(p, "transform.y")); NULL: not known yet
+[[export]] rp_node *rp_as_seen(rp_world *w, const char *path, double t, const char *ours);
+
+// a node's components
+[[export]] const char *rp_path(rp_node *n);
+[[export]] bool rp_has(rp_node *n, const char *field);
+[[export]] double rp_num(rp_node *n, const char *field);
+[[export]] long long rp_int(rp_node *n, const char *field);
+[[export]] bool rp_bool(rp_node *n, const char *field);                        // Lua's truth: nil, false: false
+[[export]] const char *rp_str(rp_node *n, const char *field);
+[[export]] int rp_count(rp_node *n, const char *field);                        // a list's length
+[[export]] void rp_set_num(rp_node *n, const char *field, double v);
+[[export]] void rp_set_int(rp_node *n, const char *field, long long v);
+[[export]] void rp_set_bool(rp_node *n, const char *field, bool v);
+[[export]] void rp_set_str(rp_node *n, const char *field, const char *v);
+[[export]] void rp_unset(rp_node *n, const char *field);
+
+// typed views: a component as a C struct of yours, its fields by name (reflection: [[name("x")]], [[skip]] work).
+// Read when asked for, written back when the call into the game returns (only what changed). Valid until then;
+// the same component asked twice in a call: the same view. Numbers, bool, enums, const char *, fixed arrays,
+// nested structs. Don't mix it with rp_set_* on the same field in one call (the view's write comes last).
+//   struct transform { double x, y; };   transform *t = rp_get(n, transform);   t->y += 1;
+[[export]] void *rp_view_(rp_node *n, const char *comp, const c2type *t);
+#define rp_get(n, T) ((T *)rp_view_(n, #T, reflect(T)))                   // the component named as the type
+#define rp_get_as(n, comp, T) ((T *)rp_view_(n, comp, reflect(T)))        // another name ("vel" as a vec2)
+#define rp_node_view(n, T) ((T *)rp_view_(n, "", reflect(T)))             // the node's components as one struct
+#export rp_get
+#export rp_get_as
+#export rp_node_view

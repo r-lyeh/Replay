@@ -1,0 +1,562 @@
+// runtime/string.c2: string with small-string optimization: up to 23 chars inline, longer on the heap.
+// [ref] https://github.com/elliotgoodrich/SSO-23 (the size is stored as is, so a zeroed string is empty)
+// Methods: s.assign("x") calls string_assign(&s, "x"), so these names never clash with other types.
+// A module: #import "runtime/string".  Only the [[export]]ed names are public.
+// string("hi"), a + b, a - b, f"{a}!" make new strings: temporaries, freed by the [[destructor]] at the
+// end of their statement unless stored (string s = a + b;), assigned or returned.
+#import "array"                      // split() gives an array(string)
+#include <stdarg.h>
+#include <ctype.h>
+
+[[export]] union string {
+    struct string_long {
+        char* buffer;
+        size_t size;
+        size_t capacity : 63;
+        size_t is_long : 1;
+    } l;
+    struct string_short {
+        char buffer[sizeof(struct string_long)-1];
+        unsigned char size : 7;
+        unsigned char is_long : 1;
+    } s;
+};
+
+enum { STRING_SHORT = sizeof(struct string_long)-1 }; // 23
+
+static_assert(sizeof(string) == STRING_SHORT + 1);
+
+[[export, pure]] bool string_is_long(string *str) {
+    return str.l.is_long;
+}
+
+[[export, pure]] char* string_data(string *str) {
+    return str.is_long() ? str.l.buffer : str.s.buffer;
+}
+
+[[export, pure]] size_t string_len(string *str) {
+    return str.is_long() ? str.l.size : (str.s.size ? str.s.size : !!str.s.buffer[0] * STRING_SHORT);
+}
+
+[[export, pure]] size_t string_cap(string *str) { // bytes, terminator included
+    return str.is_long() ? str.l.capacity : STRING_SHORT + 1;
+}
+
+// grows to `bytes`; returns `s` moved along if it pointed into str itself
+const char* string_grow_(string *str, size_t bytes, const char *s) {
+    char *old = str.data(), *p;
+    size_t at = s >= old && s < old + str.cap() ? (size_t)(s - old) : SIZE_MAX;
+    if( str.is_long() ) p = realloc(old, bytes);
+    else if( (p = malloc(bytes)) ) memcpy(p, old, str.cap());
+    if( !p ) { fprintf(stderr, "string: out of memory (%zu bytes)\n", bytes); abort(); }
+    str.l.buffer = p;
+    str.l.capacity = bytes;
+    str.l.is_long = 1;
+    return at != SIZE_MAX ? p + at : s;
+}
+
+void string_setlen_(string *str, size_t l) {
+    if( str.is_long() ) {
+        str.l.size = l;
+        str.l.buffer[l] = '\0';
+    } else {
+        str.s.size = l;
+        str.s.buffer[l] = '\0'; // l == 23: the '\0' lands on the size byte (size 0, buffer[0] != 0)
+    }
+}
+
+[[export]] string* string_assign(string *str, const char *s, size_t len = SIZE_MAX) {
+    if (!s) s = "";                                     // NULL: empty
+    size_t l = len != SIZE_MAX ? len : strlen(s);
+    if( l >= str.cap() ) s = string_grow_(str, l+1, s); // exact size
+    memmove(str.data(), s, l);                          // s may point into str itself
+    string_setlen_(str, l);
+    return str;
+}
+
+// s.append_n(p, 3): the first 3 bytes of p (which may hold zeros)
+[[export]] string* string_append_n(string *str, const char *s, size_t len) {
+    size_t l = len, n = str.len();
+    if( n + l >= str.cap() ) s = string_grow_(str, n + l + 1 > 2 * str.cap() ? n + l + 1 : 2 * str.cap(), s); // doubles
+    memmove(str.data() + n, s, l);
+    string_setlen_(str, n + l);
+    return str;
+}
+
+// s.append("text"): the text as it is ('%' too); s += "text" is the same
+[[export, operator+=]] string* string_append(string *str, const char *s) { return str.append_n(s, strlen(s)); }
+
+// its hash (FNV-1a over the text): with == it makes string a map or set key, compared by its text
+[[export, pure]] unsigned long long string_hash(string *str) {
+    const unsigned char *p = (const unsigned char *)str.data();
+    unsigned long long h = 1469598103934665603ULL;
+    for (size_t i = 0, n = str.len(); i < n; i++) h = (h ^ p[i]) * 1099511628211ULL;
+    return h;
+}
+
+[[export, destructor]] void string_free(string *str) {
+    if( str.is_long() )
+        free(str.l.buffer);
+    memset(str, 0, sizeof(string));
+}
+
+[[export]] void string_debug(string *str) {
+    printf("%d %zu/%zu `%s`+\\0\n", str.is_long(), str.len(), str.cap(), str.data());
+}
+
+// ----------------------------------------------------------------------------
+// extras
+
+[[export]] string* string_appendv(string *str, const char *fmt, va_list ap) {
+    va_list ap2;
+    va_copy(ap2, ap);
+    int l = vsnprintf(NULL, 0, fmt, ap);
+    if( l > 0 ) {
+        size_t n = str.len();
+        if( n + l >= str.cap() ) string_grow_(str, n + l + 1 > 2 * str.cap() ? n + l + 1 : 2 * str.cap(), NULL);
+        vsnprintf(str.data() + n, l + 1, fmt, ap2);
+        string_setlen_(str, n + l);
+    }
+    va_end(ap2);
+    return str;
+}
+
+// s.append("hp %d", hp): printf's formatting, picked when there are arguments after the text (an overload:
+// s.append(text) alone appends the text as it is, % and all)
+[[export]] string* string_append(string *str, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    string_appendv(str, fmt, ap);
+    va_end(ap);
+    return str;
+}
+
+[[export]] string string_fmt(const char *fmt, ...) {   // what f"..." calls: f"{x} apples" is string_fmt("%d apples", x)
+    string r;
+    va_list ap;
+    va_start(ap, fmt);
+    string_appendv(&r, fmt, ap);
+    va_end(ap);
+    return r;
+}
+
+[[export, copy]] string string_copy(string *str) {   // [[copy]]: string b = a; stores a copy
+    string r;                                           // zeroed, as every C² local
+    r.assign(str.data(), str.len());
+    return r;
+}
+
+[[export, pure, operator==]] bool string_equal(string *str, const char *s) {   // s == "hi", s != "hi"
+    return strcmp(str.data(), s) == 0;
+}
+
+[[export]] string* string_clear(string *str) { // keeps the capacity
+    string_setlen_(str, 0);
+    return str;
+}
+
+// keeps the first len bytes (nothing happens if it's shorter)
+[[export]] string* string_truncate(string *str, size_t len) {
+    if (len < string_len(str)) string_setlen_(str, len);
+    return str;
+}
+[[export]] string* string_reverse(string *str) {   // in place, by its UTF-8 characters: "añil" is "liña"
+    char *b = (char *)str.data();
+    size_t n = str.len();
+    for (size_t i = 0; i < n / 2; i++) { char t = b[i]; b[i] = b[n - 1 - i]; b[n - 1 - i] = t; }
+    for (size_t i = 0; i < n; ) {                 // each character's bytes, back in order (now its lead byte
+        size_t j = i;                             // comes after its continuation bytes)
+        while (j < n && ((unsigned char)b[j] & 0xC0) == 0x80) j++;
+        if (j == n) break;
+        for (size_t l = i, r = j; l < r; l++, r--) { char t = b[l]; b[l] = b[r]; b[r] = t; }
+        i = j + 1;
+    }
+    return str;
+}
+
+[[export]] string* string_reserve(string *str, size_t bytes) { // terminator included, as cap()
+    if( bytes > str.cap() ) string_grow_(str, bytes, NULL);
+    return str;
+}
+
+// The constructors (the macro below picks by the number of arguments):
+//   string()                     empty
+//   string("text"), string(NULL) a copy of the text (NULL: empty)
+//   string(f"hp {hp}"), string(s) a copy of another string
+//   string("%s has %d", n, hp)   printf-style, as string_fmt
+// string_n(p, len) copies len bytes.  A char * becomes a string by the one-argument form (string s = "hi";).
+[[export]] string string(const char *s) {
+    string r;                                           // zeroed, as every C² local
+    r.assign(s);
+    return r;
+}
+[[export]] string string_n(const char *s, size_t len) { // len bytes of s (it may hold zeros)
+    string r;
+    r.assign(s, len);
+    return r;
+}
+[[export]] string string_none_(void) { string r; return r; }
+[[export]] string string_one_(string s) { return string_copy(&s); }   // (a char *, NULL, or a string)
+#define string_pick_(_1, _2, _3, _4, _5, _6, _7, _8, _9, _10, _11, _12, _13, _14, _15, _16, N, ...) N
+#define string(...) string_pick_(__VA_ARGS__ __VA_OPT__(,) string_fmt, string_fmt, string_fmt, string_fmt, string_fmt, \
+    string_fmt, string_fmt, string_fmt, string_fmt, string_fmt, string_fmt, string_fmt, string_fmt, string_fmt, string_fmt, \
+    string_one_, string_none_)(__VA_ARGS__)
+#export string
+
+// ----------------------------------------------------------------------------
+// operators
+
+[[export, pure, operator==]] bool string_equal_s(string *str, string *s) {      // a == b
+    return str.len() == s.len() && memcmp(str.data(), s.data(), str.len()) == 0;
+}
+
+[[export, operator+=]] string* string_append_s(string *str, string *s) {  // a += b
+    return str.append_n(s.data(), s.len());
+}
+
+[[export, operator[]]] char* string_at(string *str, long i) {             // s[0], s[-1] (the last char)
+    long n = (long)str.len();
+    if( i < 0 ) i += n;
+    if( i < 0 || i >= n ) { fprintf(stderr, "string: index %ld out of range [0, %ld)\n", i < 0 ? i - n : i, n); abort(); }
+    return str.data() + i;
+}
+
+// the first and the last char, 0 for an empty string (s[0], s[-1] abort on one)
+[[export, pure]] char string_first(string *str) { return str.len() ? str.data()[0] : 0; }
+[[export, pure]] char string_last(string *str) { size_t n = str.len(); return n ? str.data()[n - 1] : 0; }
+[[export, pure]] char string_front(string *str) { return str.first(); }   // C++'s names
+[[export, pure]] char string_back(string *str) { return str.last(); }
+
+[[export, operator+]] string string_concat(string *a, const char *b) {    // a + "x": a new string
+    string r;
+    r.reserve(a.len() + strlen(b) + 1);
+    r.append_n(a.data(), a.len());
+    r.append(b);
+    return r;
+}
+
+[[export, operator+]] string string_concat_s(string *a, string *b) {      // a + b
+    string r;
+    r.reserve(a.len() + b.len() + 1);
+    r.append_n(a.data(), a.len());
+    r.append_n(b.data(), b.len());
+    return r;
+}
+
+[[export, operator+=]] string* string_append_c(string *str, char c) {      // s += 'x'
+    return str.append_n(&c, 1);
+}
+
+[[export, operator+]] string string_prepend(const char *a, string *b) {   // "x" + b
+    string r;
+    size_t n = strlen(a);
+    r.reserve(n + b.len() + 1);
+    r.append_n(a, n);
+    r.append_n(b.data(), b.len());
+    return r;
+}
+
+[[pure]] int string_cmp_(const char *a, size_t an, const char *b, size_t bn) {
+    int c = memcmp(a, b, an < bn ? an : bn);
+    return c ? c : (an > bn) - (an < bn);
+}
+[[export, pure, operator<]] bool string_less(string *a, string *b) {            // a < b, and so > <= >=: sorting
+    return string_cmp_(a.data(), a.len(), b.data(), b.len()) < 0;
+}
+[[export, pure, operator<]] bool string_less_c(string *a, const char *b) {      // a < "x"
+    return string_cmp_(a.data(), a.len(), b, strlen(b)) < 0;
+}
+[[export, pure, operator<]] bool string_less_cs(const char *a, string *b) {     // "x" < b (and so b > "x")
+    return string_cmp_(a, strlen(a), b.data(), b.len()) < 0;
+}
+
+[[export, operator-=]] string* string_remove(string *str, const char *s, size_t len = SIZE_MAX) {   // every s, in place
+    size_t l = len != SIZE_MAX ? len : strlen(s), n = str.len(), w = 0;
+    if( !l ) return str;
+    char *d = str.data();
+    for( size_t i = 0; i < n; ) {
+        if( i + l <= n && memcmp(d + i, s, l) == 0 ) i += l;
+        else d[w++] = d[i++];
+    }
+    string_setlen_(str, w);
+    return str;
+}
+
+[[export, operator-=]] string* string_remove_s(string *str, string *s) {  // a -= b
+    string t = s.copy();                                // (s may be str itself)
+    str.remove(t.data(), t.len());
+    t.free();
+    return str;
+}
+
+[[export, operator-]] string string_minus(string *a, const char *b) {     // a - "x": a without any "x"
+    string r = a.copy();
+    r.remove(b);
+    return r;
+}
+
+[[export, operator-]] string string_minus_s(string *a, string *b) {       // a - b
+    string r = a.copy();
+    r.remove(b.data(), b.len());
+    return r;
+}
+
+// ----------------------------------------------------------------------------
+// searching (kit.string.h's strmatch, strstri, strcnt)
+
+[[pure]] bool match_(const char *s, const char *w, bool nocase) {   // '*': any run; '?': one char, but not '.'
+    for (;; s++, w++) {
+        if (*w == '*') {
+            while (*w == '*') w++;
+            if (!*w) return true;
+            for (; *s; s++) if (match_(s, w, nocase)) return true;
+            return false;
+        }
+        if (!*w) return !*s;
+        if (!*s) return false;
+        if (*w == '?') { if (*s == '.') return false; continue; }
+        if (nocase ? tolower((unsigned char)*s) != tolower((unsigned char)*w) : *s != *w) return false;
+    }
+}
+// "photo.png".match("*.png"); matchi ignores case
+[[export, pure]] bool string_match(string *str, const char *wildcard) { return match_(str.data(), wildcard, false); }
+[[export, pure]] bool string_matchi(string *str, const char *wildcard) { return match_(str.data(), wildcard, true); }
+
+[[pure]] long find_(const char *s, size_t n, const char *sub, size_t from, bool nocase, bool last) {
+    size_t m = strlen(sub);
+    long found = -1;
+    if (m > n) return -1;
+    for (size_t i = from; i + m <= n; i++) {
+        size_t k = 0;
+        while (k < m && (nocase ? tolower((unsigned char)s[i + k]) == tolower((unsigned char)sub[k]) : s[i + k] == sub[k])) k++;
+        if (k == m) { found = (long)i; if (!last) break; }
+    }
+    return found;
+}
+// where sub starts (a byte index), from byte `from` on; -1 if it isn't there.  findi ignores case;
+// rfind and rfindi give the last one
+[[export, pure]] long string_find(string *str, const char *sub, size_t from = 0) { return find_(str.data(), str.len(), sub, from, false, false); }
+[[export, pure]] long string_findi(string *str, const char *sub, size_t from = 0) { return find_(str.data(), str.len(), sub, from, true, false); }
+[[export, pure]] long string_rfind(string *str, const char *sub) { return find_(str.data(), str.len(), sub, 0, false, true); }
+[[export, pure]] long string_rfindi(string *str, const char *sub) { return find_(str.data(), str.len(), sub, 0, true, true); }
+// the same, as a position from 1 (0: it isn't there), true when found, even at the start:
+//   if (long at = s.pos("here")) puts(s.data() + at - 1);
+[[export, pure]] long string_pos(string *str, const char *sub, size_t from = 0) { return find_(str.data(), str.len(), sub, from, false, false) + 1; }
+[[export, pure]] long string_posi(string *str, const char *sub, size_t from = 0) { return find_(str.data(), str.len(), sub, from, true, false) + 1; }
+[[export, pure]] long string_rpos(string *str, const char *sub) { return find_(str.data(), str.len(), sub, 0, false, true) + 1; }
+[[export, pure]] long string_rposi(string *str, const char *sub) { return find_(str.data(), str.len(), sub, 0, true, true) + 1; }
+
+// how many times the char c is in it
+[[export, pure]] size_t string_count(string *str, int c) {
+    size_t n = 0;
+    const char *p = str.data();
+    for (size_t i = 0, l = str.len(); i < l; i++) n += p[i] == (char)c;
+    return n;
+}
+
+// ----------------------------------------------------------------------------
+// split and join
+
+// the pieces between delimiters (any of the chars in delims; a run of them counts as one):
+//   "20/12/2026 13:30".split(":/ ")          {"20", "12", "2026", "13", "30"}
+// max_separators keeps each run of delimiters as a piece too, cut to that many chars:
+//   "20/:/12/2026 13:30".split(":/ ", 1)     {"20", "/", "12", "/", "2026", " ", "13", ":", "30"}
+// The array and its strings are the caller's: tokens.free() frees both.
+// ----------------------------------------------------------------------------
+// glyphs: what a reader takes for one character: e and a combining accent, 👍🏽, 🇪🇸, a family emoji.
+// Unicode's extended grapheme clusters (UAX #29, Unicode 15.1; not yet its rule GB9c, for Indic conjuncts).
+// for (string g : s.glyphs()) walks them; s.glyphs() elsewhere is an array(string) of them.
+
+enum { G_OTHER, G_CR, G_LF, G_CONTROL, G_EXTEND, G_ZWJ, G_RI, G_PREPEND, G_SPACING, G_L, G_V, G_T, G_LV, G_LVT, G_PICT };
+
+int glyph_prop_(unsigned c) {   // Grapheme_Cluster_Break, and Extended_Pictographic as G_PICT
+    static unsigned table[1100];  // where each property starts: (first code point << 4) | property
+    static int n;
+    if (!n) {                     // (decoded on first use: 5 base64 digits each, from Unicode's own files)
+        const char *s =
+        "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"
+        "AAgSgAAgYDAAgcAAAg0EAAg8QAAhIuAAhIwAAhOeAAhOgAAhlOAAhmgAAhqeAAhqwAAjGuAAjHAAAjKOAAjKQAAjiOAAjiQAAjz+"
+        "AAj0AAAj6eAAj9AAAj+OAAj+wAAkwuAAkwwAAlquAAlrAAAltuAAltwAAlwOAAlwQAAl++AAl/wAAmAOAAmBgAAmB+AAmEwAAmFO"
+        "AAmhgAAmkOAAnBgAAnCOAAnEwAAnFOAAnFQAAnFuAAnFwAAnHeAAnHgAAnIeAAnIgAAnKOAAnKQAAnM+AAnNQAAnROAAnRQAAnR+"
+        "AAnSAAAnTOAAnTQAAnTuAAnTwAAnU+AAnVgAAnV+AAnWAAAnY+AAnaAAAnleAAnmAAAnoeAAnogAAnsOAAnsQAAnv+AAnwAAApNO"
+        "AApNgAArBeAArCAAArG+AArHQAArUOAArUQAArVeAArVgAAs70AAs8gAAtf0AAtgAAAt4EAAuAAAAwKkAAwMOAAwMQAAwPeAAwPg"
+        "AAwmUAAwmwAAyl+AAymAAAymeAAymgACmb0ACmcwACmdEACmfgACmnkACmoAACm8EACm8gACoAkACoAwACoBkACoBwACoC0ACoDA"
+        "ACoI4ACoJUACoJ4ACoKAACoLEACoLQACogIACoggACotIACoxEACoxgACo4EACo8gACo/0ACpAAACpJkACpLgACpR0ACpUoACpVA"
+        "ACpYJACpfQACpgEACpg4ACphAACps0ACptIACptkACpuoACpvEACpvoACpwQACp5UACp5gACqKUACqL4ACqMUACqM4ACqNUACqNw"
+        "ACqQ0ACqRAACqTEACqTYACqTgACqfEACqfQACqsEACqsQACqskACqtQACqt0ACquQACqvkACqwAACqwUACqwgACq64ACq7EACq7o"
+        "ACq8AACq9YACq9kACq9wACr44ACr5UACr5oACr6EACr6YACr6wACr7IACr7UACr7gADXsKADXxwADXy7ADX/AAD7HkAD7HwAD+AE"
+        "AD+EAAD+IEAD+MAAD+/zAD/AAAD/nkAD/oAAD/8DAD//AAEB/UAEB/gAEC4EAEC4QAEDdkAEDewAEKAUAEKBAAEKBUAEKBwAEKDE"
+        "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";
+        for (; s[0]; s += 5) {
+            unsigned v = 0;
+            for (int k = 0; k < 5; k++) {
+                char ch = s[k];
+                v = v << 6 | (unsigned)(ch >= 'a' ? ch - 'a' + 26 : ch >= 'A' ? ch - 'A' : ch >= '0' ? ch - '0' + 52 : ch == '+' ? 62 : 63);
+            }
+            table[n++] = v;
+        }
+    }
+    if (c >= 0xAC00 && c <= 0xD7A3) return (c - 0xAC00) % 28 ? G_LVT : G_LV;   // Hangul syllables
+    int lo = 0, hi = n - 1;       // the last start at or before c
+    while (lo < hi) {
+        int mid = (lo + hi + 1) / 2;
+        if (table[mid] >> 4 <= c) lo = mid; else hi = mid - 1;
+    }
+    return (int)(table[lo] & 15);
+}
+
+unsigned glyph_cp_(const char **p, const char *e) {   // one UTF-8 character (a stray byte: itself)
+    const unsigned char *s = (const unsigned char *)*p;
+    unsigned c = *s++;
+    int more = c < 0xC0 ? 0 : c < 0xE0 ? 1 : c < 0xF0 ? 2 : 3;
+    if (more) {
+        c &= 0x3Fu >> more;
+        for (int i = 0; i < more && (const char *)s < e && (*s & 0xC0) == 0x80; i++) c = c << 6 | (*s++ & 0x3F);
+    }
+    *p = (const char *)s;
+    return c;
+}
+
+// where the glyph starting at p ends (p < e)
+[[export]] const char *string_glyph_end_(const char *p, const char *e) {
+    const char *q = p;
+    int prev = glyph_prop_(glyph_cp_(&q, e));
+    int ri = prev == G_RI, pict = prev == G_PICT, pict_zwj = 0;   // RI's in a row; pictograph, Extend*, ZWJ
+    while (q < e) {
+        const char *r = q;
+        int cur = glyph_prop_(glyph_cp_(&r, e));
+        bool keep;
+        if (prev == G_CR && cur == G_LF) keep = true;                                       // GB3
+        else if (prev == G_CR || prev == G_LF || prev == G_CONTROL) keep = false;           // GB4
+        else if (cur == G_CR || cur == G_LF || cur == G_CONTROL) keep = false;              // GB5
+        else if (prev == G_L && (cur == G_L || cur == G_V || cur == G_LV || cur == G_LVT)) keep = true;   // GB6
+        else if ((prev == G_LV || prev == G_V) && (cur == G_V || cur == G_T)) keep = true;  // GB7
+        else if ((prev == G_LVT || prev == G_T) && cur == G_T) keep = true;                 // GB8
+        else if (cur == G_EXTEND || cur == G_ZWJ || cur == G_SPACING) keep = true;          // GB9, GB9a
+        else if (prev == G_PREPEND) keep = true;                                            // GB9b
+        else if (prev == G_ZWJ && cur == G_PICT && pict_zwj) keep = true;                   // GB11
+        else if (prev == G_RI && cur == G_RI && ri % 2 == 1) keep = true;                   // GB12, GB13
+        else keep = false;                                                                  // GB999
+        if (!keep) break;
+        pict_zwj = pict && cur == G_ZWJ;
+        if (cur == G_PICT) pict = 1;
+        else if (cur != G_EXTEND) pict = 0;
+        ri = cur == G_RI ? ri + 1 : 0;
+        prev = cur;
+        q = r;
+    }
+    return q;
+}
+
+string glyph_scratch_[8];          // a long glyph's text (over 23 bytes), for a while
+int glyph_turn_;
+
+// for (string g : ...glyphs()): the next glyph into *g, which owns nothing (a short one is held in the
+// string itself; a longer one in one of glyph_scratch_, until 8 more long ones)
+[[export]] void string_glyph_next_(const char **p, const char *e, string *g) {
+    const char *q = string_glyph_end_(*p, e);
+    size_t len = (size_t)(q - *p);
+    if (len <= STRING_SHORT) {
+        memset(g, 0, sizeof *g);
+        g.assign(*p, len);
+    } else {
+        string *s = &glyph_scratch_[glyph_turn_++ % 8];
+        s.assign(*p, len);
+        memcpy(g, s, sizeof *g);
+    }
+    *p = q;
+}
+
+[[export]] array(string) string_glyphs(string *str) {   // each glyph, a string of its own
+    array(string) out;
+    const char *p = str.data(), *e = p + str.len();
+    while (p < e) {
+        const char *q = string_glyph_end_(p, e);
+        out.push(string_n(p, (size_t)(q - p)));
+        p = q;
+    }
+    return out;
+}
+
+[[export]] array(string) string_split(string *str, const char *delims, unsigned max_separators = 0) {
+    array(string) out = NULL;
+    const char *p = str.data(), *e = p + str.len();
+    while (p < e) {
+        const char *q = p;
+        while (q < e && !(*q && strchr(delims, *q))) q++;
+        if (q > p) out.push(string_n(p, (size_t)(q - p)));
+        p = q;
+        while (q < e && *q && strchr(delims, *q)) q++;
+        if (q > p && max_separators) out.push(string_n(p, (size_t)(q - p) < max_separators ? (size_t)(q - p) : max_separators));
+        p = q;
+    }
+    return out;
+}
+
+// its lines, without their "\n" or "\r\n"; empty lines too (a last "\n" doesn't start one more)
+[[export]] array(string) string_lines(string *str) {
+    array(string) out = NULL;
+    const char *p = str.data(), *e = p + str.len();
+    while (p < e) {
+        const char *q = p;
+        while (q < e && *q != '\n') q++;
+        const char *end = q > p && q[-1] == '\r' ? q - 1 : q;
+        out.push(string_n(p, (size_t)(end - p)));
+        p = q < e ? q + 1 : q;
+    }
+    return out;
+}
+
+// the strings of an array, with sep between them: {"20", "12"}.join("+") is "20+12"; one string: itself;
+// none: ""
+[[export]] string string_join_(string *items, size_t n, const char *sep) {
+    string r;
+    size_t sl = sep ? strlen(sep) : 0;
+    for (size_t i = 0; i < n; i++) {
+        if (i && sl) r.append_n(sep, sl);
+        r.append_n(items[i].data(), items[i].len());
+    }
+    return r;
+}
+#define array_join(a, sep) string_join_((a), array_count(a), (sep))
+#export array_join

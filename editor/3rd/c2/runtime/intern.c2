@@ -1,0 +1,48 @@
+// runtime/intern.c2: interned text, one pointer per distinct text (kit.stable.h's intern).  Equal texts
+// get the same pointer, so they compare with == and hash as pointers; the text lives until intern_free().
+//
+//   const char *a = intern("sword"), *b = intern(name.data(), name.len());   // a == b if name is "sword"
+//   const char *c = intern(begin, end - begin);  // the text in [begin, end)
+//   const char *d = intern(&name), *e = name.intern();   // a string's
+//   intern_free();                               // every interned text, at once
+//
+// The table is the program's: a hot reload starts an empty one (texts interned before stay valid only
+// if the previous program is kept).  Not thread-safe.
+// A module: #import "runtime/intern" (part of #import "runtime").
+#import "map"
+#import "hash"
+#import "string"
+
+typedef struct intern_node { size_t len; struct intern_node *next; char text[]; } intern_node;
+map(u64, intern_node *) intern_tab_;            // memhash(text) -> a chain of the texts with that hash
+
+// the one copy of the len bytes at s (len SIZE_MAX: up to its zero), zero-terminated; NULL for NULL
+[[export]] const char *intern(const char *s, size_t len = SIZE_MAX) {
+    if (!s) return NULL;
+    if (len == SIZE_MAX) len = strlen(s);
+    u64 h = memhash(s, len);
+    intern_node **head = intern_tab_.get(h);
+    for (intern_node *n = head ? *head : NULL; n; n = n->next)
+        if (n->len == len && memcmp(n->text, s, len) == 0) return n->text;
+    intern_node *n = malloc(sizeof *n + len + 1);         // one block a text: its pointer never moves
+    if (!n) { fprintf(stderr, "intern: out of memory\n"); abort(); }
+    n->len = len;
+    n->next = head ? *head : NULL;
+    memcpy(n->text, s, len);
+    n->text[len] = 0;
+    intern_tab_.set(h, n);
+    return n->text;
+}
+[[export]] const char *intern(string *s) { return intern(s.data(), s.len()); }
+
+// how many texts are interned
+[[export]] size_t intern_count(void) {
+    size_t c = 0;
+    for (auto *e : intern_tab_) for (intern_node *n = e.value; n; n = n->next) c++;
+    return c;
+}
+// frees every interned text: the pointers intern() gave are dangling after it
+[[export]] void intern_free(void) {
+    for (auto *e : intern_tab_) for (intern_node *n = e.value, *next; n; n = next) { next = n->next; free(n); }
+    intern_tab_.free();
+}

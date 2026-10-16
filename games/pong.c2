@@ -1,0 +1,233 @@
+// pong.c2
+// about: Pong in C², as one file: the same game as pong.lua (its world, its rules), its systems in C²
+// The first game in C² (docs/C_GAMES.md): setup() builds the world, its data written as Lua data (rp_spawn), and
+// names its systems (rp_system); each system is <name>_run (once a tick per live node that has its components),
+// <name>_tick (once a tick) or <name>_on_key. Everything the game knows lives in the world's components, so it
+// saves, rewinds and replicates as pong.lua does; the code is C².
+//   replay.exe games\pong.c2
+// Press play, then ESC to give the keyboard to the game: W / S move the left paddle, the computer plays the right.
+// (pong.lua's debug drawing isn't here; online play comes later: docs/C_GAMES.md)
+#import "runtime"                                         // (string, f-strings)
+#import "replay"
+
+void setup(rp_world *w) {
+    rp_spawn(w, "/classes/paddle", "{ player = { type = 'int', value = 1, min = 1, max = 2 },"
+                                   "  up = { type = 'string', value = 'w', options = { 'w', 'up', 'i' } },"
+                                   "  down = { type = 'string', value = 's', options = { 's', 'down', 'k' } } }");
+    rp_spawn(w, "/data/rules", "{ arena = { h = 400, w = 600 }, win = 7, serve_speed = 260, speedup = 1.06, max_speed = 720,"
+                               "  english = 4, paddle_speed = 340, ai_speed = 230, restart_after = 5 }");
+    rp_spawn(w, "/data/score", "{ left = 0, right = 0, serve = 1, over = false, wait = 0, replicate = true }");
+    rp_spawn(w, "/data/input/p1", "{ held = {}, replicate = 1 }");
+    rp_spawn(w, "/data/input/p2", "{ held = {}, replicate = { by = 2, cmd = true } }");
+    rp_spawn(w, "/objects/left", "{ transform = { x = -280 }, color = { 120, 220, 255 }, rect = { fill = true, h = 72, w = 12 },"
+                                 "  paddle = { player = 1, down = 's', up = 'w' }, replicate = { by = 1, input = 1, interp = true } }");
+    rp_spawn(w, "/objects/right", "{ transform = { x = 280 }, color = { 255, 150, 90 }, rect = { fill = true, h = 72, w = 12 },"
+                                  "  paddle = { player = 2, down = 's', up = 'w' }, replicate = { by = 1, input = 2, interp = true } }");
+    rp_spawn(w, "/objects/ball", "{ transform = { x = 0, y = 0 }, color = { 240, 240, 240 }, circle = { fill = true, r = 7 },"
+                                 "  vel = { x = 260, y = 90 }, replicate = { by = 1, predict = true, snap = 40 } }");
+    rp_spawn(w, "/objects/field/top", "{ transform = { y = -203 }, color = { 90, 96, 120 }, rect = { fill = true, h = 6, w = 610 } }");
+    rp_spawn(w, "/objects/field/bottom", "{ transform = { y = 203 }, color = { 90, 96, 120 }, rect = { fill = true, h = 6, w = 610 } }");
+    rp_spawn(w, "/objects/field/net", "{ color = { 60, 64, 80 }, rect = { fill = true, h = 400, w = 2 } }");
+    rp_spawn(w, "/objects/hud/left", "{ transform = { x = -70, y = -185 }, color = { 120, 220, 255 }, text = { '0', size = 4 } }");
+    rp_spawn(w, "/objects/hud/right", "{ transform = { x = 46, y = -185 }, color = { 255, 150, 90 }, text = { '0', size = 4 } }");
+    rp_spawn(w, "/objects/hud/help", "{ transform = { x = -176, y = 216 }, color = { 90, 96, 120 },"
+                                     "  text = 'W / S move; the computer plays until player 2 joins' }");
+    rp_spawn(w, "/objects/hud/banner", "{ transform = { x = 0, y = -12 }, color = { 240, 240, 240 }, text = { '', size = 3 }, hidden = true }");
+    rp_spawn(w, "/objects/hud/banner/countdown", "{ transform = { x = 0, y = 34 }, color = { 150, 155, 175 }, text = { '', size = 1 } }");
+
+    // systems: a node each; /systems' order is the run order
+    rp_spawn(w, "/systems", "{ order = { 'input', 'paddles', 'ball', 'score', 'banner' } }");
+    rp_system(w, "input", "");
+    rp_system(w, "paddles", "transform paddle rect");
+    rp_system(w, "ball", "transform vel circle");
+    rp_system(w, "score", "");
+    rp_system(w, "banner", "");
+}
+
+// input: which keys each player holds (data: it saves, rewinds and replicates)
+void input_on_key(rp_world *w, const char *key, bool down, int player) {
+    rp_node *me = rp_node_at(w, f"/data/input/p{player}".data());
+    if (!me) return;                                       // (players 3, 4: watching)
+    const char *pad = !strcmp(key, "pad dpup") || !strcmp(key, "pad up") ? "w"
+                    : !strcmp(key, "pad dpdown") || !strcmp(key, "pad down") ? "s" : NULL;
+    for (int i = 0; i < 2; i++) {
+        const char *k = i == 0 ? key : pad;
+        if (!k) continue;
+        if (down) rp_set_bool(me, f"held.{k}".data(), true);
+        else rp_unset(me, f"held.{k}".data());
+    }
+}
+
+// components as structs (typed views: rp_get reads one once, what changed is written back when the call returns)
+struct transform { double x, y; };
+struct vel { double x, y; };
+struct circle { double r; };
+struct rect { double w, h; };
+struct paddle { long long player; const char *up, *down; };
+struct arena { double h, w; };
+struct rules { arena arena; double serve_speed, speedup, max_speed, english, paddle_speed, ai_speed; long long win; };
+
+// paddles: their player's up / down keys, or the computer while that player isn't in the game
+void paddles_run(rp_world *w, rp_node *n, double dt) {
+    rules *R = rp_node_view(rp_node_at(w, "/data/rules"), rules);   // (a node's components as one struct)
+    transform *x = rp_get(n, transform);
+    paddle *p = rp_get(n, paddle);
+    int player = p->player ? (int)p->player : 1;
+    rp_node *input = rp_node_at(w, f"/data/input/p{player}".data());
+    double dy = 0;
+    if (!rp_player(w, player)) {
+        rp_node *ball = rp_node_at(w, "/objects/ball");
+        bool coming = (rp_get(ball, vel)->x > 0) == (x->x > 0);   // the ball is heading this way
+        double target = coming ? rp_get(ball, transform)->y : 0;
+        double d = target - x->y;
+        double step = R->ai_speed * dt;
+        dy = fmax(-step, fmin(step, d));
+    } else if (input) {
+        const char *up = p->up, *dn = p->down;
+        if (up && rp_bool(input, f"held.{up}".data())) dy = dy - R->paddle_speed * dt;
+        if (dn && rp_bool(input, f"held.{dn}".data())) dy = dy + R->paddle_speed * dt;
+    }
+    double lim = R->arena.h / 2 - rp_get(n, rect)->h / 2;
+    x->y = fmax(-lim, fmin(lim, x->y + dy));
+}
+
+// ball: moves, bounces off the walls and the paddles (faster each hit, angled by where it hits), scores
+struct ball { double x, y, vx, vy, r; };
+
+static void hit_paddle(ball *b, rules *R, double py, double ph) {
+    double speed = fmin(sqrt(b.vx * b.vx + b.vy * b.vy) * R->speedup, R->max_speed);
+    double off = (b.y - py) / ph;                          // -1 top edge .. 1 bottom edge
+    b.vx = -b.vx;
+    b.vy = b.vy + off * R->english * 60;
+    double k = speed / sqrt(b.vx * b.vx + b.vy * b.vy);
+    b.vx = b.vx * k; b.vy = b.vy * k;
+    double minx = speed * 0.5;                             // at most 60 degrees from horizontal
+    if (fabs(b.vx) < minx) {
+        b.vx = (b.vx < 0 ? -1 : 1) * minx;
+        b.vy = (b.vy < 0 ? -1 : 1) * sqrt(speed * speed - minx * minx);
+    }
+}
+
+// swept: the ball moves along a segment each tick; the first thing it hits, it bounces at, and goes on from there
+static void move(rp_world *w, ball *b, rules *R, double dt) {
+    double hh = R->arena.h / 2;
+    rp_node *pads[8];
+    int np = rp_query(w, "paddle transform rect", pads, 8);
+    for (int i = 0; i < 8; i++) {                          // a few bounces per tick at most
+        double t = dt, hit_py = 0, hit_ph = 0, hit_face = 0;
+        int what = 0;                                      // 1 a wall, 2 a paddle
+        if (b.vy < 0) {
+            double tw = (-hh + b.r - b.y) / b.vy;
+            if (tw < t) { t = fmax(0, tw); what = 1; }
+        } else if (b.vy > 0) {
+            double tw = (hh - b.r - b.y) / b.vy;
+            if (tw < t) { t = fmax(0, tw); what = 1; }
+        }
+        for (int j = 0; j < np; j++) {                     // the face the ball is moving toward
+            transform *pt = rp_get(pads[j], transform);
+            rect *pr = rp_get(pads[j], rect);
+            double px = pt->x, py = pt->y, pw = pr->w / 2, ph = pr->h / 2;
+            int dir = px > b.x ? 1 : -1;
+            if (b.vx * dir > 0) {
+                double face = px - dir * (pw + b.r);
+                double tp = (face - b.x) / b.vx;
+                if (tp < 0 && fabs(b.x - px) < pw + b.r) tp = 0;   // already touching
+                if (tp >= 0 && tp < t) {
+                    double y = b.y + b.vy * tp;
+                    if (fabs(y - py) <= ph + b.r) { t = tp; what = 2; hit_py = py; hit_ph = ph; hit_face = face; }
+                }
+            }
+        }
+        b.x = b.x + b.vx * t; b.y = b.y + b.vy * t;        // to the impact (or the whole way)
+        dt = dt - t;
+        if (what == 1) b.vy = -b.vy;
+        else if (what == 2) { b.x = hit_face; hit_paddle(b, R, hit_py, hit_ph); }
+        else break;
+        if (dt <= 0) break;
+    }
+}
+
+void ball_run(rp_world *w, rp_node *n, double dt) {
+    rules *R = rp_node_view(rp_node_at(w, "/data/rules"), rules);
+    rp_node *score = rp_node_at(w, "/data/score");
+    if (rp_bool(score, "over")) return;                    // game over: the ball waits (the banner)
+    transform *x = rp_get(n, transform);
+    vel *v = rp_get(n, vel);
+    ball b = { x->x, x->y, v->x, v->y, rp_get(n, circle)->r };
+    move(w, &b, R, dt);
+    x->x = b.x; x->y = b.y; v->x = b.vx; v->y = b.vy;
+
+    double hw = R->arena.w / 2;
+    const char *side = b.x < -hw - 20 ? "right" : b.x > hw + 20 ? "left" : NULL;
+    if (side) {
+        long long s = rp_int(score, side) + 1;
+        rp_set_int(score, side, s);
+        if (s >= R->win) {                                 // game over: the banner shows it
+            rp_set_str(score, "over", side);
+            rp_set_int(score, "wait", 0);
+            long long l = rp_int(score, "left"), r = rp_int(score, "right");
+            rp_log(w, f"{side} wins {l} - {r}".data());
+        }
+        long long sv = -rp_int(score, "serve");            // serve: alternate sides
+        rp_set_int(score, "serve", sv);
+        int up = (rp_int(score, "left") + rp_int(score, "right")) % 2 == 0 ? 1 : -1;
+        x->x = 0; x->y = 0;
+        v->x = R->serve_speed * sv;
+        v->y = R->serve_speed * 0.35 * up;
+    }
+}
+
+// score: the HUD shows the score
+void score_tick(rp_world *w, double dt) {
+    rp_node *s = rp_node_at(w, "/data/score");
+    long long l = rp_int(s, "left"), r = rp_int(s, "right");
+    rp_set_str(rp_node_at(w, "/objects/hud/left"), "text[0]", f"{l}".data());
+    rp_set_str(rp_node_at(w, "/objects/hud/right"), "text[0]", f"{r}".data());
+}
+
+// banner: when the game is over, "left wins 7 - 3" big and centred in the winner's colour, a countdown under it;
+// space, enter, escape (anyone's) or the countdown's end plays again
+static bool pressed(rp_world *w) {
+    static const char *restart[] = { "space", "return", "keypad enter", "escape", "pad a", "pad start" };
+    rp_node *in[8];
+    int n = rp_select(w, "/data/input/*", in, 8);
+    for (int i = 0; i < n; i++)
+        for (int k = 0; k < countof(restart); k++)
+            if (rp_bool(in[i], f"held.{restart[k]}".data())) return true;
+    return false;
+}
+static double centre(const char *text, long long size) { return (double)(-(long long)strlen(text) * 8 * size) / 2; }   // (debug font: 8 px a char)
+
+void banner_tick(rp_world *w, double dt) {
+    rp_node *score = rp_node_at(w, "/data/score"), *rules = rp_node_at(w, "/data/rules");
+    rp_node *b = rp_node_at(w, "/objects/hud/banner"), *t = rp_node_at(w, "/objects/hud/banner/countdown");
+    if (!rp_bool(score, "over")) { rp_set_bool(b, "hidden", true); return; }
+
+    double wait = rp_num(score, "wait") + dt;
+    rp_set_num(score, "wait", wait);
+    double left = (rp_has(rules, "restart_after") ? rp_num(rules, "restart_after") : 5) - wait;
+    if (left <= 0 || pressed(w)) {                         // a key, or nobody pressed one: play again
+        rp_set_int(score, "left", 0); rp_set_int(score, "right", 0); rp_set_bool(score, "over", false); rp_set_int(score, "wait", 0);
+        rp_set_bool(b, "hidden", true);
+        return;
+    }
+    const char *over = rp_str(score, "over");
+    long long sl = rp_int(score, "left"), sr = rp_int(score, "right");
+    string text = f"{over} wins {sl} - {sr}";
+    long long size = rp_has(b, "text.size") ? rp_int(b, "text.size") : 3;
+    rp_set_str(b, "text[0]", text.data());
+    double bx = centre(text.data(), size);
+    rp_set_num(b, "transform.x", bx);
+    rp_set_int(b, "transform.y", -60 - 4 * size);         // above the ball waiting in the middle
+    rp_node *winner = rp_node_at(w, f"/objects/{over}".data());
+    for (int i = 0; i < 3; i++) rp_set_int(b, f"color[{i}]".data(), rp_int(winner, f"color[{i}]".data()));
+    rp_unset(b, "hidden");
+
+    long long secs = (long long)ceil(left);
+    string line = f"new game in {secs}";
+    long long ts = rp_has(t, "text.size") ? rp_int(t, "text.size") : 1;
+    rp_set_str(t, "text[0]", line.data());
+    rp_set_num(t, "transform.x", centre(line.data(), ts) - bx);   // child of the banner: relative to it
+    rp_set_int(t, "transform.y", 8 * size + 10);
+    text.free(); line.free();
+}

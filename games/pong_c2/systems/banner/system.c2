@@ -1,0 +1,48 @@
+// banner: when the game is over, "left wins 7 - 3" big and centred in the winner's colour, a countdown under it;
+// space, enter, escape (anyone's) or the countdown's end plays again
+#import "replay"
+
+static bool pressed(rp_world *w) {
+    static const char *restart[] = { "space", "return", "keypad enter", "escape", "pad a", "pad start" };
+    rp_node *in[8];
+    int n = rp_select(w, "/data/input/*", in, 8);
+    for (int i = 0; i < n; i++)
+        for (int k = 0; k < countof(restart); k++)
+            if (rp_bool(in[i], f"held.{restart[k]}".data())) return true;
+    return false;
+}
+static double centre(const char *text, long long size) { return (double)(-(long long)strlen(text) * 8 * size) / 2; }   // (debug font: 8 px a char)
+
+void tick(rp_world *w, double dt) {
+    rp_node *score = rp_node_at(w, "/data/score"), *rules = rp_node_at(w, "/data/rules");
+    rp_node *b = rp_node_at(w, "/objects/hud/banner"), *t = rp_node_at(w, "/objects/hud/banner/countdown");
+    if (!rp_bool(score, "over")) { rp_set_bool(b, "hidden", true); return; }
+
+    double wait = rp_num(score, "wait") + dt;
+    rp_set_num(score, "wait", wait);
+    double left = (rp_has(rules, "restart_after") ? rp_num(rules, "restart_after") : 5) - wait;
+    if (left <= 0 || pressed(w)) {                         // a key, or nobody pressed one: play again
+        rp_set_int(score, "left", 0); rp_set_int(score, "right", 0); rp_set_bool(score, "over", false); rp_set_int(score, "wait", 0);
+        rp_set_bool(b, "hidden", true);
+        return;
+    }
+    const char *over = rp_str(score, "over");
+    long long sl = rp_int(score, "left"), sr = rp_int(score, "right");
+    string text = f"{over} wins {sl} - {sr}";
+    long long size = rp_has(b, "text.size") ? rp_int(b, "text.size") : 3;
+    rp_set_str(b, "text[0]", text.data());
+    double bx = centre(text.data(), size);
+    rp_set_num(b, "transform.x", bx);
+    rp_set_int(b, "transform.y", -60 - 4 * size);         // above the ball waiting in the middle
+    rp_node *winner = rp_node_at(w, f"/objects/{over}".data());
+    for (int i = 0; i < 3; i++) rp_set_int(b, f"color[{i}]".data(), rp_int(winner, f"color[{i}]".data()));
+    rp_unset(b, "hidden");
+
+    long long secs = (long long)ceil(left);
+    string line = f"new game in {secs}";
+    long long ts = rp_has(t, "text.size") ? rp_int(t, "text.size") : 1;
+    rp_set_str(t, "text[0]", line.data());
+    rp_set_num(t, "transform.x", centre(line.data(), ts) - bx);   // child of the banner: relative to it
+    rp_set_int(t, "transform.y", 8 * size + 10);
+    text.free(); line.free();
+}

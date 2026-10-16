@@ -1,0 +1,18 @@
+// runtime/runtime.c2: the C² runtime, which every .c2 program has (#import "runtime" without asking;
+// c2 -noruntime leaves it out): strings, arrays, maps and sets, coroutines, try/throw, reflection, hashing,
+// interned text, saving and loading (JSON5, XML), documents, and the call stack.
+#import "string"
+#import "array"
+#import "map"
+#import "coro"
+#import "try"
+#import "reflect"
+#import "hash"
+#import "intern"
+#import "debug"
+#import "doc"
+#import "serial"
+
+// let x = 1; is auto x = 1; (let *p = &v; for (let x : items))
+#define let auto
+#export let

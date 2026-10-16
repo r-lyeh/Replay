@@ -1,0 +1,99 @@
+// runtime/array.c2: the C² runtime's dynamic array: a plain `T *` with its count and capacity stored just
+// before the first element (as in r-lyeh/min's array(t)), so a[i], passing it to C and
+// countof-free loops all work.  A null pointer is an empty array: `array(int) a;` needs no
+// initializer in .c2.
+//
+//   array(int) a;
+//   array_push(a, 1); array_push(a, 2);
+//   for (int i = 0; i < array_count(a); i++) printf("%d\n", a[i]);
+//   array_foreach(a, it) *it *= 10;
+//   int last = array_pop(a);
+//   array_free(a);
+//
+// The macros take the array variable itself (they may reallocate it) and evaluate each argument
+// once.  Growth doubles; out of memory aborts with a message.
+// A module: #import "runtime/array".  The macros are #export-ed; what they call is [[export]]ed too, since
+// they expand in the importer's code.
+
+[[export]] struct array_header { size_t count, cap; };   // 16 bytes: elements stay 16-aligned
+
+#define array_hdr_(a) ((array_header *)(void *)(a) - 1)
+
+[[export]] void *array_grow_(void *a, size_t n, size_t esize) {        // capacity for n elements
+    array_header *h = a ? array_hdr_(a) : NULL;
+    size_t cap = h ? h->cap : 0;
+    if (n <= cap) return a;
+    size_t want = cap ? cap * 2 : 8;
+    if (want < n) want = n;
+    if (want > (SIZE_MAX - sizeof(array_header)) / esize) { fprintf(stderr, "array: too large\n"); abort(); }
+    array_header *g = realloc(h, sizeof(array_header) + want * esize);
+    if (!g) { fprintf(stderr, "array: out of memory (%zu elements)\n", want); abort(); }
+    if (!h) g->count = 0;
+    g->cap = want;
+    return g + 1;
+}
+
+[[export]] void array_reverse_(void *a, size_t count, size_t esize) {   // the elements' bytes swapped: no
+    unsigned char *p = (unsigned char *)a;                                // copies, nothing destroyed
+    for (size_t i = 0; i < count / 2; i++) {
+        unsigned char *x = p + i * esize, *y = p + (count - 1 - i) * esize;
+        for (size_t k = 0; k < esize; k++) { unsigned char t = x[k]; x[k] = y[k]; y[k] = t; }
+    }
+}
+
+[[export]] void array_check_(size_t i, size_t count, const char *what) {
+    if (i >= count) { fprintf(stderr, "array_%s: index %zu out of range (count %zu)\n", what, i, count); abort(); }
+}
+
+#define array(T) T * [[__c2_array]]           /* a T * the compiler knows as an array(T) (reflection) */
+#define array_count(a) ((a) ? array_hdr_(a)->count : (size_t)0)
+#define array_cap(a) ((a) ? array_hdr_(a)->cap : (size_t)0)
+#define array_reserve(a, n) ((void)((a) = array_grow_((a), (n), sizeof *(a))))
+#define array_push(a, ...) ({ typeof(a) *a_ = &(a); typeof(**a_) v_ = (__VA_ARGS__); size_t n_ = array_count(*a_); \
+    *a_ = array_grow_(*a_, n_ + 1, sizeof **a_); memcpy(*a_ + n_, &v_, sizeof v_); memset(&v_, 0, sizeof v_); array_hdr_(*a_)->count = n_ + 1; })
+#define array_pop(a) ({ typeof(a) a_ = (a); array_check_(0, array_count(a_), "pop"); a_[--array_hdr_(a_)->count]; })
+#define array_last(a) (*({ typeof(a) a_ = (a); array_check_(0, array_count(a_), "last"); &a_[array_count(a_) - 1]; }))
+// elements whose type has a destructor (string...) are destroyed when they leave: free, clear, erase, resize
+#define array_drop_(a, from, to) ({ void (*d_)(void *) = (void (*)(void *))__c2_dtor(*(a)); \
+    if (d_) for (size_t k_ = (from); k_ < (to); k_++) d_(&(a)[k_]); })
+#define array_resize(a, n) ({ typeof(a) *a_ = &(a); size_t n_ = (n), c_ = array_count(*a_); \
+    if (n_ < c_) array_drop_(*a_, n_, c_); \
+    if (n_ || *a_) { *a_ = array_grow_(*a_, n_, sizeof **a_); \
+        if (n_ > c_) memset(*a_ + c_, 0, (n_ - c_) * sizeof **a_); array_hdr_(*a_)->count = n_; } })
+#define array_insert(a, i, ...) ({ typeof(a) *a_ = &(a); size_t i_ = (i), c_ = array_count(*a_); \
+    typeof(**a_) v_ = (__VA_ARGS__); array_check_(i_, c_ + 1, "insert"); \
+    *a_ = array_grow_(*a_, c_ + 1, sizeof **a_); \
+    memmove(*a_ + i_ + 1, *a_ + i_, (c_ - i_) * sizeof **a_); memcpy(*a_ + i_, &v_, sizeof v_); memset(&v_, 0, sizeof v_); array_hdr_(*a_)->count++; })
+#define array_erase(a, i) ({ typeof(a) a_ = (a); size_t i_ = (i), c_ = array_count(a_); \
+    array_check_(i_, c_, "erase"); array_drop_(a_, i_, i_ + 1); memmove(a_ + i_, a_ + i_ + 1, (c_ - i_ - 1) * sizeof *a_); array_hdr_(a_)->count--; })
+#define array_clear(a) ({ typeof(a) a_ = (a); if (a_) { array_drop_(a_, 0, array_count(a_)); array_hdr_(a_)->count = 0; } })
+#define array_free(a) ({ typeof(a) *a_ = &(a); if (*a_) { array_drop_(*a_, 0, array_count(*a_)); free(array_hdr_(*a_)); } *a_ = NULL; })
+// a new array with a copy of each element (an element with a [[copy]], a string, is copied through it)
+#define array_copy(a) ({ typeof_unqual(a) cs_ = (a), cd_ = NULL; size_t cn_ = array_count(cs_); \
+    if (cn_) array_reserve(cd_, cn_); for (size_t ci_ = 0; ci_ < cn_; ci_++) array_push(cd_, cs_[ci_]); cd_; })
+// elements compare as map keys do: text for char *, [[operator==]] for a type with one, else the bytes
+[[export]] bool array_same_(const void *a, const void *b, size_t size, int text, void *const *ops) {
+    if (ops) return ((bool (*)(const void *, const void *))ops[0])(a, b);
+    if (text) { const char *x = *(const char *const *)a, *y = *(const char *const *)b; return x == y || (x && y && !strcmp(x, y)); }
+    return memcmp(a, b, size) == 0;
+}
+// the index of the first element equal to v, or -1
+#define array_find(a, ...) ({ typeof(a) fa_ = (a); typeof(*fa_) fv_ = (__VA_ARGS__); long fi_ = -1; \
+    void *const *fo_ = (void *const *)__c2_keyops(fv_); int ft_ = _Generic(fv_, char *: 1, const char *: 1, default: 0); \
+    for (size_t k_ = 0; k_ < array_count(fa_); k_++) if (array_same_(&fa_[k_], &fv_, sizeof fv_, ft_, fo_)) { fi_ = (long)k_; break; } \
+    if (fo_ && fo_[3]) ((void (*)(void *))fo_[3])(&fv_); fi_; })
+#define array_has(a, ...) (array_find(a, __VA_ARGS__) >= 0)
+#define array_first(a) (*({ typeof(a) a_ = (a); array_check_(0, array_count(a_), "first"); a_; }))
+#define array_front(a) (*({ typeof(a) a_ = (a); array_check_(0, array_count(a_), "front"); a_; }))   /* C++'s names */
+#define array_back(a) (*({ typeof(a) a_ = (a); array_check_(0, array_count(a_), "back"); &a_[array_count(a_) - 1]; }))
+#define array_capacity array_cap
+#define array_data(a) (a)
+#define array_begin(a) (a)
+#define array_end(a) ((a) + array_count(a))
+#define array_sort(a, cmp) qsort((a), array_count(a), sizeof *(a), (cmp))
+#define array_foreach(a, it) for (typeof(*(a)) *it = (a), *it##_end_ = (a) + array_count(a); it < it##_end_; it++)
+
+#export array array_count array_cap array_reserve array_push array_pop array_last array_resize
+#define array_reverse(a) ({ typeof(a) a_ = (a); if (a_) array_reverse_(a_, array_count(a_), sizeof *a_); a_; })   /* in place */
+#export array_insert array_erase array_clear array_free array_copy array_sort array_foreach array_reverse
+#export array_find array_has array_first array_front array_back array_capacity array_data array_begin array_end

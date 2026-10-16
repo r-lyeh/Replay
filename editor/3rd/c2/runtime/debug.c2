@@ -1,0 +1,75 @@
+// runtime/debug.c2: what a program can learn about itself while it runs.  A module: #import "runtime/debug"
+// (part of #import "runtime").
+//
+//   stacktrace(8)       the 8 innermost calls, innermost first:   "update() at game.c2:42\n" each
+//   stacktrace(-8)      the same calls, outermost first
+//   stacktrace(8, 1)    skipping the innermost one (say, the function that asked)
+//
+// The call stack is the one -g keeps (c2 -g, or C2_set_debug for a host's scripts), the same on every
+// platform; without -g there is none, and stacktrace() gives "".
+//
+//   debugging()          a debugger is attached (Visual Studio, gdb, lldb...)
+//   breakpoint()         stop in it here (nothing without one): __on_breakpoint() decides
+//   asserting()          assert() checks: false when the program is built with -DNDEBUG
+//   assert(hp >= 0)      when false: __on_assert("hp >= 0", "game.c2:42"): stderr, the call stack, a stop in
+//   assert(hp >= 0, "hp went negative")    the debugger if there is one, then abort().  With -DNDEBUG,
+//   assert(hp >= 0, "hp %d at %s", hp, who)  nothing: the condition isn't even evaluated (C's assert);
+//                        the message is printf's: the arguments after it are evaluated only on failure
+//
+// __on_breakpoint() and __on_assert() are [[weak]] defaults: a program defines its own to log, count, show
+// a dialog, or carry on; __on_assert.weak(message, location) runs the default from there.
+#import "string"
+
+int __c2_stacktrace(char *out, int size, int num, int skip);   // the host's (c2.c)
+int __c2_debugging(void);
+void __c2_trap(void);
+
+[[export]] bool debugging(void) { return __c2_debugging() != 0; }
+
+
+// a breakpoint() was reached; by default: stop in the debugger, if one is attached
+[[export, weak]] void __on_breakpoint(void) { __c2_trap(); }
+
+[[export]] void breakpoint(void) { __on_breakpoint(); }
+
+// an assert() failed; by default: say so with the call stack (-g), stop in the debugger if there is one, abort()
+[[export, weak]] void __on_assert(const char *message, const char *location) {
+    fflush(stdout);
+    fprintf(stderr, "%s: assertion failed%s%s\n", location ? location : "?", message ? ": " : "", message ? message : "");
+    char buf[4096];
+    if (__c2_stacktrace(buf, (int)sizeof buf, 16, 2) > 0) fprintf(stderr, "%s", buf);
+    fflush(stderr);
+    __c2_trap();
+    abort();
+}
+
+// assert(cond), assert(cond, "why") and assert(cond, "hp %d", hp): a macro, so it can show the condition's
+// text and, with -DNDEBUG, leave it unevaluated
+[[export]] void assert_fail_(const char *cond, const char *location, const char *fmt = NULL, ...) {
+    char text[1024];
+    if (fmt) {
+        int n = snprintf(text, sizeof text, "%s (", cond);
+        va_list ap;
+        va_start(ap, fmt);
+        if (n > 0 && n < (int)sizeof text) n += vsnprintf(text + n, sizeof text - n, fmt, ap);
+        va_end(ap);
+        if (n > 0 && n < (int)sizeof text - 1) snprintf(text + n, sizeof text - n, ")");
+    }
+    __on_assert(fmt ? text : cond, location);
+}
+#ifdef NDEBUG
+#define assert(cond, ...) ((void)0)
+#else
+#define assert(cond, ...) ((cond) ? (void)0 : assert_fail_(#cond, __FILE__LINE__ __VA_OPT__(,) __VA_ARGS__))
+#endif
+#export assert
+
+// whether assert() checks: it does, unless the condition goes unevaluated
+[[export]] bool asserting(void) { bool enabled = 0; assert(enabled |= 1); return enabled; }
+
+// abs(num) frames from the current stack, after the innermost skip ones (stacktrace itself isn't one)
+[[export]] string stacktrace(int num, int skip = 0) {
+    char buf[16384];
+    __c2_stacktrace(buf, (int)sizeof buf, num, skip + 1);
+    return string(buf);
+}
